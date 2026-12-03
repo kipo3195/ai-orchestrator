@@ -159,3 +159,45 @@ CREATE TABLE IF NOT EXISTS returned_message_assessment_reason (
         REFERENCES returned_message_request (tenant_id, request_id)
         ON DELETE CASCADE
 );
+
+
+-- Label-triggered message audio summary acceptance (generation is a later phase).
+CREATE TABLE IF NOT EXISTS message_audio_summary_request (
+    tenant_id VARCHAR(100) NOT NULL,
+    request_id VARCHAR(100) NOT NULL,
+    trigger_id VARCHAR(100) NOT NULL,
+    source_type VARCHAR(40) NOT NULL,
+    source_ref VARCHAR(200) NOT NULL,
+    trigger_type VARCHAR(40) NOT NULL,
+    delivery_mode VARCHAR(40) NOT NULL,
+    request_payload TEXT NOT NULL,
+    required_voice_type VARCHAR(1) NOT NULL,
+    status VARCHAR(40) NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, request_id),
+    CONSTRAINT uq_audio_summary_source UNIQUE (tenant_id, source_type, source_ref, trigger_type)
+);
+
+CREATE TABLE IF NOT EXISTS message_audio_summary_recipient (
+    tenant_id VARCHAR(100) NOT NULL,
+    request_id VARCHAR(100) NOT NULL,
+    user_id VARCHAR(100) NOT NULL,
+    eligible BOOLEAN NOT NULL,
+    reason VARCHAR(100),
+    PRIMARY KEY (tenant_id, request_id, user_id),
+    CONSTRAINT fk_audio_summary_recipient_request FOREIGN KEY (tenant_id, request_id)
+        REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE
+);
+
+-- Keep all request/trigger identities bound even when source deduplication reuses a request.
+CREATE TABLE IF NOT EXISTS message_audio_summary_identity (
+    tenant_id VARCHAR(100) NOT NULL,
+    request_id VARCHAR(100) NOT NULL,
+    trigger_id VARCHAR(100) NOT NULL,
+    canonical_request_id VARCHAR(100) NOT NULL,
+    request_payload TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, request_id),
+    CONSTRAINT uq_audio_summary_identity_trigger UNIQUE (tenant_id, trigger_id),
+    CONSTRAINT fk_audio_summary_identity_request FOREIGN KEY (tenant_id, canonical_request_id)
+        REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE
+);

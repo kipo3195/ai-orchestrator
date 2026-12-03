@@ -5,7 +5,8 @@ import java.util.Arrays;
 public enum AiFeature {
 
     CONVERSATION_START("conversation-start"),
-    RETURNED_MESSAGE_TOPICS("returned-message-topics");
+    RETURNED_MESSAGE_TOPICS("returned-message-topics"),
+    MESSAGE_AUDIO_SUMMARY("message-audio-summary");
 
     private final String key;
 
