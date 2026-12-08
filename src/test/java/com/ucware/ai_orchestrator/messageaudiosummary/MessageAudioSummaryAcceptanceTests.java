@@ -104,6 +104,7 @@ class MessageAudioSummaryAcceptanceTests {
     void cleanUp() {
         owner.stop(0);
         jdbc.update("DELETE FROM message_audio_summary_request");
+        jdbc.update("DELETE FROM message_audio_summary_generation");
     }
 
     @Test

@@ -1,8 +1,8 @@
-# Message Audio Summary — 라벨 요청 접수
+# Message Audio Summary — 라벨 요청 접수 및 생성 실행 등록
 
-초기 범위는 `LABEL_MATCHED + MESSAGE + RECIPIENT_PUSH` 요청의 검증과 영속 접수다.
-생성 작업 실행, Context 저장, 음성 프로필, 캐시, callback 및 Push는 아직 구현하지 않는다.
-접수 상태 `DETECTED`는 생성 대기를 뜻하며 자동 실행을 보장하지 않는다.
+범위는 `LABEL_MATCHED + MESSAGE + RECIPIENT_PUSH` 요청의 검증·영속 접수와 음성 유형별 결과 재사용 및 생성 실행 등록이다.
+Omni AI 호출, Context 저장, 음성 프로필, callback/status 반영 및 Push는 아직 구현하지 않는다.
+접수 상태 `DETECTED`와 별도로 생성 실행을 `QUEUED`로 영속화한다. 실행 소비자는 아직 없으므로 자동 실행을 보장하지 않는다.
 
 ## HTTP 계약
 
@@ -48,7 +48,7 @@
 ## 처리 및 저장
 
 계약 검증 → 만료 확인 → 원본 조회 및 원본 수신자 목록 대조 → Global/Feature/User 정책 평가
-→ 만료 재확인 → 트랜잭션으로 요청·수신자 판단·식별자 저장 순서다.
+→ 만료 재확인 → 트랜잭션으로 요청·수신자 판단·식별자 저장 및 음성 실행 확보 순서다.
 원본이 없거나 조회가 실패하면 접수 데이터를 저장하지 않는다.
 일부 수신자의 정책/권한 거절은 해당 수신자만 제외하며, 허용된 수신자의 D/S/A를 다시 계산한다.
 조회 장애 시에는 일부 수신자를 제외하고 접수하지 않고 503으로 반환한다.
@@ -59,6 +59,51 @@ requestId/triggerId 재사용은 전체 불변 입력을 비교한다. 목록 �
 새 식별자로 같은 원본·수신자·음성 snapshot을 보내면 기존 접수를 반환하고 식별자도 연결한다.
 이 경우 occurredAt/expiresAt는 기존 접수 값을 유지한다. 다른 snapshot은 충돌로 거절한다.
 요청 snapshot과 수신자별 허용/거절 결과는 별도로 저장한다.
+
+## 음성 결과 및 생성 실행 트랜잭션
+
+`AudioSummaryRepository.create()`는 신규 접수와 기존 접수 모두에 대해 같은 트랜잭션에서 다음을 처리한다.
+
+1. 원본별 canonical 요청 행을 `FOR UPDATE`로 잠근다. 현재 지원하는 trigger는 LABEL_MATCHED 하나다.
+2. 저장된 적격 수신자의 필요 유형을 사용한다. A는 D와 S로 분리하며 A 파일을 만들지 않는다.
+3. tenant/원본 유형/원본 참조/D 또는 S/사양 버전별 최신 생성 시도를 확인한다.
+4. 유효한 완료 결과는 REUSED, QUEUED/RUNNING 실행은 WAITING으로 반환한다.
+5. 없거나 실패·만료·불완전한 결과면 새 generationId와 증가한 attempt로 QUEUED 실행을 등록한다.
+6. 요청과 각 음성 유형의 generationId를 연결한다. 재시도 시 연결은 새 시도로 바꾸고 이전 실행 이력은 보존한다.
+
+실행·요청 연결까지 모두 커밋하거나 모두 롤백한다. 행 잠금과 생성 시도의 유일성 제약으로 동시 접수의 중복 등록을 방지한다.
+기존 DETECTED 요청에 실행이 없는 경우도 재접수 시 복구한다. 다른 수신자/라벨 snapshot의 요청을 충돌 처리하는 기존 규칙은 유지한다.
+
+`message_audio_summary_generation`은 다음을 저장한다.
+
+| 필드 | 의미 |
+| --- | --- |
+| status | QUEUED / RUNNING / COMPLETED / FAILED 생성 실행 상태 |
+| file_status | PENDING / CONVERTING / STORED / FAILED 파일 처리 상태 |
+| availability | NOT_READY / PARTIALLY_AVAILABLE / AVAILABLE / UNAVAILABLE 음성 제공 가능 상태. 사용자 권한과는 별도 |
+| omni_execution_id | 후속 Omni AI 호출에서 연결할 외부 실행 ID(현재 null) |
+| file_ref | 완료 파일의 내부 참조(다운로드 URL이나 접근 권한을 의미하지 않음) |
+| valid_until | 완료 결과의 유효기간 |
+| specification_version | 현재 고정 v1. 요약·음성 사양 변경 시 버전을 바꿔 이전 결과와 분리 |
+| attempt | 동일 원본·유형·사양의 생성 시도 번호 |
+
+전체 결과 재사용 조건은 availability=AVAILABLE + COMPLETED + STORED + 비어 있지 않은 file_ref + 현재 DB 시각보다 미래인 valid_until이다.
+유효기간이나 파일 참조가 없는 완료 결과는 재사용하지 않는다. file_status=FAILED인 실행은 진행 중으로 취급하지 않는다.
+최초 INSERT는 status=QUEUED, file_status=PENDING, availability=NOT_READY다.
+RUNNING 실행의 availability가 PARTIALLY_AVAILABLE이어도 create()는 WAITING으로 기존 실행에 연결하며,
+부분 제공 상태를 내부 CreationResult.generations에 그대로 반환한다. WAITING은 다운로드 금지를 뜻하지 않는다.
+availability는 저장된 제공 상태이며 현재 사용자 권한·유효기간·실제 청크 준비 여부의 검증을 대신하지 않는다.
+실제 저장소에서의 파일 존재 여부는 이번 범위에서 조회하지 않는다.
+청크 저장·조회, 상태 갱신 callback/status, 첫 청크 Push, 다운로드·스트리밍 API는 아직 구현하지 않았다.
+따라서 현재 신규 실행의 availability는 자동으로 NOT_READY에서 바뀌지 않는다.
+원본 본문 버전은 현재 요청 계약에 없으므로 수정된 원본의 자동 무효화는 지원하지 않는다.
+진행 중 실행의 timeout/복구 및 실패 원인의 재시도 정책은 후속 실행 처리에서 정해야 한다.
+
+`CreationResult.generations`는 유형별 generation과 CREATED/WAITING/REUSED 판정을 반환한다.
+CREATED는 외부 호출 완료가 아니라 호출할 실행이 DB에 등록됐다는 뜻이다.
+요청 수준의 `created`와 별개이므로 기존 요청에도 신규 실행이 등록될 수 있다.
+HTTP 응답은 기존 접수 계약을 유지한다. callback/status에 따른 상태 변경은 아직 연결하지 않았으며
+테스트에서는 완료·실패 상태를 DB에 구성해 분기를 검증한다.
 
 ## Message owner 연동
 
@@ -104,9 +149,14 @@ message-audio-summary.message-query.request-timeout=5s
 base-url 미설정 시 접수는 503으로 차단된다. 다른 tenant를 이 서버에 조회하지 않는다.
 기존 내부 API와 동일하게 신뢰된 ingress 경계에서 노출해야 하며, 이 변경에 인바운드 인증 방식 변경은 포함하지 않는다.
 H2/MariaDB 스키마는 기존 배포 절차대로 서비스 시작 전에 별도 적용한다.
+기존 message_audio_summary_generation 테이블에 availability 컬럼이 없는 환경은 코드 배포 전에
+각 DB 디렉터리의 add-audio-availability.sql을 한 번 적용한다. 신규 DB는 schema.sql만 사용한다.
+업그레이드는 유효한 기존 완료 파일만 AVAILABLE로 보정하고, 실패·만료·불완전한 완료 결과는 UNAVAILABLE,
+나머지는 NOT_READY로 둔다. 기존 데이터에 청크가 있다고 추정하지 않으며, 이미 컬럼이 있는 DB에 재실행하지 않는다.
 
 ## 검증 범위
 
 자동화 테스트는 HTTP 계약, 실제 HTTP 클라이언트와 로컬 owner 서버의 요청·오류 처리,
 정책 평가, 원본 부재/장애 시 미저장, H2 트랜잭션·동시 접수·식별자 충돌을 검증한다.
+음성 유형별 재사용·실행 대기·부분 생성 등록·실패/만료 재시도·동시 재시도·전체 롤백도 검증한다.
 실제 ingress/Message owner/MariaDB를 연결한 통합 검증과 음성 생성은 별도 검증 대상이다.

@@ -201,3 +201,40 @@ CREATE TABLE IF NOT EXISTS message_audio_summary_identity (
     CONSTRAINT fk_audio_summary_identity_request FOREIGN KEY (tenant_id, canonical_request_id)
         REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE
 );
+
+
+-- Durable generation work, independent of trigger/request identities. No external calls in acceptance.
+CREATE TABLE IF NOT EXISTS message_audio_summary_generation (
+    tenant_id VARCHAR(100) NOT NULL,
+    generation_id VARCHAR(36) NOT NULL,
+    source_type VARCHAR(40) NOT NULL,
+    source_ref VARCHAR(200) NOT NULL,
+    voice_type VARCHAR(1) NOT NULL CHECK (voice_type IN ('D', 'S')),
+    specification_version VARCHAR(40) NOT NULL,
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    status VARCHAR(40) NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED')),
+    file_status VARCHAR(40) NOT NULL CHECK (file_status IN ('PENDING', 'CONVERTING', 'STORED', 'FAILED')),
+    availability VARCHAR(40) NOT NULL DEFAULT 'NOT_READY',
+    CONSTRAINT ck_audio_summary_availability CHECK
+        (availability IN ('NOT_READY', 'PARTIALLY_AVAILABLE', 'AVAILABLE', 'UNAVAILABLE')),
+    omni_execution_id VARCHAR(200),
+    file_ref VARCHAR(1000),
+    valid_until TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, generation_id),
+    CONSTRAINT uq_audio_summary_generation_attempt UNIQUE
+        (tenant_id, source_type, source_ref, voice_type, specification_version, attempt)
+);
+
+CREATE TABLE IF NOT EXISTS message_audio_summary_request_audio (
+    tenant_id VARCHAR(100) NOT NULL,
+    request_id VARCHAR(100) NOT NULL,
+    voice_type VARCHAR(1) NOT NULL CHECK (voice_type IN ('D', 'S')),
+    generation_id VARCHAR(36) NOT NULL,
+    PRIMARY KEY (tenant_id, request_id, voice_type),
+    CONSTRAINT fk_audio_summary_audio_request FOREIGN KEY (tenant_id, request_id)
+        REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE,
+    CONSTRAINT fk_audio_summary_audio_generation FOREIGN KEY (tenant_id, generation_id)
+        REFERENCES message_audio_summary_generation (tenant_id, generation_id)
+);

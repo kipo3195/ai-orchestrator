@@ -1,6 +1,7 @@
 package com.ucware.ai_orchestrator.messageaudiosummary.infrastructure.persistence;
 
-import static com.ucware.ai_orchestrator.messageaudiosummary.domain.AudioSummaryVoiceType.D;
+import static com.ucware.ai_orchestrator.messageaudiosummary.domain.AudioSummaryVoiceType.*;
+import static com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummaryRepository.Resolution.*;
 import static org.assertj.core.api.Assertions.*;
 
 import java.time.Instant;
@@ -27,6 +28,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ucware.ai_orchestrator.messageaudiosummary.application.AudioSummaryRequestException;
 import com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummaryRepository.CreationResult;
 import com.ucware.ai_orchestrator.messageaudiosummary.domain.AudioSummaryLifecycle.RecipientAssessment;
+import com.ucware.ai_orchestrator.messageaudiosummary.domain.AudioSummaryGeneration;
+import com.ucware.ai_orchestrator.messageaudiosummary.domain.AudioSummaryVoiceType;
 import com.ucware.ai_orchestrator.messageaudiosummary.domain.LabelTriggeredAudioSummaryRequest;
 import com.ucware.ai_orchestrator.messageaudiosummary.domain.LabelTriggeredAudioSummaryRequest.Recipient;
 import com.ucware.ai_orchestrator.messageaudiosummary.domain.LabelTriggeredAudioSummaryRequest.SourceRef;
@@ -50,6 +53,7 @@ class JdbcAudioSummaryRepositoryTests {
     @AfterEach
     void cleanUp() {
         jdbc.update("DELETE FROM message_audio_summary_request");
+        jdbc.update("DELETE FROM message_audio_summary_generation");
     }
 
     @Test
@@ -153,6 +157,9 @@ class JdbcAudioSummaryRepositoryTests {
             assertThat(results.stream().filter(CreationResult::created).count()).isEqualTo(1);
             assertThat(results.stream().map(r -> r.lifecycle().request().requestId()).distinct()).hasSize(1);
             assertCounts(1, 1, count);
+            assertThat(results.stream().flatMap(r -> r.generations().stream())
+                    .filter(g -> g.resolution() == CREATED).count()).isEqualTo(1);
+            assertGenerationCounts(1, 1);
         } finally {
             start.countDown();
             executor.shutdownNow();
@@ -166,6 +173,234 @@ class JdbcAudioSummaryRepositoryTests {
                 .isInstanceOfSatisfying(AudioSummaryRequestException.class,
                         ex -> assertThat(ex.reason()).isEqualTo(AudioSummaryRequestException.Reason.PERSISTENCE_UNAVAILABLE));
         assertCounts(0, 0, 0);
+    }
+
+    @Test
+    void registersSeparateDAndSGenerationsAndWaitsOnRetransmission() {
+        var request = bothVoices();
+        var assessments = bothAssessments();
+        var result = repository.create(request, A, assessments);
+        assertThat(result.generations()).extracting(r -> r.generation().voiceType()).containsExactly(D, S);
+        assertThat(result.generations()).allSatisfy(r -> {
+            assertThat(r.resolution()).isEqualTo(CREATED);
+            assertThat(r.generation().status()).isEqualTo(AudioSummaryGeneration.Status.QUEUED);
+            assertThat(r.generation().fileStatus()).isEqualTo(AudioSummaryGeneration.FileStatus.PENDING);
+            assertThat(r.generation().availability()).isEqualTo(AudioSummaryGeneration.Availability.NOT_READY);
+            assertThat(r.generation().attempt()).isEqualTo(1);
+        });
+        var repeated = repository.create(request, A, assessments);
+        assertThat(repeated.generations()).allSatisfy(r -> assertThat(r.resolution()).isEqualTo(WAITING));
+        assertThat(repeated.generations()).extracting(r -> r.generation().generationId())
+                .containsExactlyElementsOf(result.generations().stream().map(r -> r.generation().generationId()).toList());
+        assertGenerationCounts(2, 2);
+    }
+
+    @Test
+    void reusesValidDAndOnlyCreatesMissingS() {
+        seedGeneration("ucware", "cached-d", D, "v1", "COMPLETED", "STORED", "file-d", 3600);
+        var result = repository.create(bothVoices(), A, bothAssessments());
+        assertThat(result.generations()).extracting(r -> r.resolution()).containsExactly(REUSED, CREATED);
+        assertThat(result.generations().get(0).generation().fileRef()).isEqualTo("file-d");
+        assertThat(result.generations().get(0).generation().availability()).isEqualTo(AudioSummaryGeneration.Availability.AVAILABLE);
+        assertThat(jdbc.queryForObject("SELECT generation_id FROM message_audio_summary_request_audio WHERE voice_type = 'D'",
+                String.class)).isEqualTo("cached-d");
+        assertGenerationCounts(2, 2);
+    }
+
+    @Test
+    void attachesToRunningConversionInsteadOfCreatingAnotherExecution() {
+        seedGeneration("ucware", "running-d", D, "v1", "RUNNING", "CONVERTING", null, null);
+        var result = repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
+        assertThat(result.generations().get(0).resolution()).isEqualTo(WAITING);
+        assertThat(result.generations().get(0).generation().fileStatus())
+                .isEqualTo(AudioSummaryGeneration.FileStatus.CONVERTING);
+        assertGenerationCounts(1, 1);
+    }
+
+    @Test
+    void queuedGenerationPersistsNotReadyAndReturnsItOnRetransmission() {
+        var request = request("ucware", "r-1", "t-1", "m-1");
+        repository.create(request, D, ASSESSMENTS);
+        assertThat(jdbc.queryForObject("SELECT availability FROM message_audio_summary_generation", String.class))
+                .isEqualTo("NOT_READY");
+        var repeated = repository.create(request, D, ASSESSMENTS);
+        assertThat(repeated.generations().get(0).generation().availability())
+                .isEqualTo(AudioSummaryGeneration.Availability.NOT_READY);
+        assertThat(repeated.generations().get(0).resolution()).isEqualTo(WAITING);
+        assertGenerationCounts(1, 1);
+    }
+
+    @Test
+    void partiallyAvailableRunningGenerationRemainsSharedInsteadOfBeingRegenerated() {
+        seedGeneration("ucware", "partial-d", D, "v1", "RUNNING", "CONVERTING", null, null);
+        jdbc.update("UPDATE message_audio_summary_generation SET availability = 'PARTIALLY_AVAILABLE'");
+        var result = repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
+        assertThat(result.generations().get(0).resolution()).isEqualTo(WAITING);
+        assertThat(result.generations().get(0).generation().generationId()).isEqualTo("partial-d");
+        assertThat(result.generations().get(0).generation().availability())
+                .isEqualTo(AudioSummaryGeneration.Availability.PARTIALLY_AVAILABLE);
+        assertThat(result.generations().get(0).generation().status()).isEqualTo(AudioSummaryGeneration.Status.RUNNING);
+        assertGenerationCounts(1, 1);
+    }
+
+    @Test
+    void unavailableCompletedFileIsNotReusedEvenWhenItsFileReferenceAndExpiryAreValid() {
+        seedGeneration("ucware", "revoked-d", D, "v1", "COMPLETED", "STORED", "file-d", 3600);
+        jdbc.update("UPDATE message_audio_summary_generation SET availability = 'UNAVAILABLE'");
+        var result = repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
+        assertThat(result.generations().get(0).resolution()).isEqualTo(CREATED);
+        assertThat(result.generations().get(0).generation().attempt()).isEqualTo(2);
+        assertThat(result.generations().get(0).generation().availability())
+                .isEqualTo(AudioSummaryGeneration.Availability.NOT_READY);
+        assertGenerationCounts(2, 1);
+    }
+
+    @Test
+    void databaseRejectsUnknownAvailability() {
+        repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
+        assertThatThrownBy(() -> jdbc.update("UPDATE message_audio_summary_generation SET availability = 'INVALID'"))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThat(jdbc.queryForObject("SELECT availability FROM message_audio_summary_generation", String.class))
+                .isEqualTo("NOT_READY");
+    }
+
+    @Test
+    void expiredCompletedResultCreatesNewAttemptAndPreservesPreviousFile() {
+        seedGeneration("ucware", "expired-d", D, "v1", "COMPLETED", "STORED", "expired-file", -1);
+        var result = repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
+        assertThat(result.generations().get(0).resolution()).isEqualTo(CREATED);
+        assertThat(result.generations().get(0).generation().attempt()).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT file_ref FROM message_audio_summary_generation WHERE generation_id = 'expired-d'",
+                String.class)).isEqualTo("expired-file");
+        assertGenerationCounts(2, 1);
+    }
+
+    @Test
+    void failedConversionCreatesNewAttemptAndRelinksExistingRequest() {
+        var request = request("ucware", "r-1", "t-1", "m-1");
+        var first = repository.create(request, D, ASSESSMENTS);
+        jdbc.update("UPDATE message_audio_summary_generation SET status = 'FAILED', file_status = 'FAILED'");
+        var retry = repository.create(request, D, ASSESSMENTS);
+        assertThat(retry.created()).isFalse();
+        assertThat(retry.generations().get(0).resolution()).isEqualTo(CREATED);
+        assertThat(retry.generations().get(0).generation().attempt()).isEqualTo(2);
+        assertThat(retry.generations().get(0).generation().generationId())
+                .isNotEqualTo(first.generations().get(0).generation().generationId());
+        assertThat(jdbc.queryForObject("SELECT generation_id FROM message_audio_summary_request_audio", String.class))
+                .isEqualTo(retry.generations().get(0).generation().generationId());
+        assertGenerationCounts(2, 1);
+    }
+
+    @Test
+    void completedResultWithoutFileOrValidityIsNotReused() {
+        seedGeneration("ucware", "incomplete-d", D, "v1", "COMPLETED", "STORED", null, 3600);
+        var result = repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
+        assertThat(result.generations().get(0).resolution()).isEqualTo(CREATED);
+        assertThat(result.generations().get(0).generation().attempt()).isEqualTo(2);
+        jdbc.update("UPDATE message_audio_summary_generation SET status = 'COMPLETED', file_status = 'STORED', file_ref = 'file'");
+        var retry = repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
+        assertThat(retry.generations().get(0).resolution()).isEqualTo(CREATED);
+        assertThat(retry.generations().get(0).generation().attempt()).isEqualTo(3);
+    }
+
+    @Test
+    void neverReusesAnotherTenantOrSpecification() {
+        seedGeneration("other", "other-tenant", D, "v1", "COMPLETED", "STORED", "private-file", 3600);
+        seedGeneration("ucware", "old-spec", D, "old", "COMPLETED", "STORED", "old-file", 3600);
+        var result = repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
+        assertThat(result.generations().get(0).resolution()).isEqualTo(CREATED);
+        assertThat(result.generations().get(0).generation().attempt()).isEqualTo(1);
+        assertGenerationCounts(3, 1);
+    }
+
+    @Test
+    void existingDetectedRequestWithoutGenerationIsRecovered() {
+        var request = request("ucware", "r-1", "t-1", "m-1");
+        repository.create(request, D, ASSESSMENTS);
+        jdbc.update("DELETE FROM message_audio_summary_request_audio");
+        jdbc.update("DELETE FROM message_audio_summary_generation");
+        var recovered = repository.create(request, D, ASSESSMENTS);
+        assertThat(recovered.created()).isFalse();
+        assertThat(recovered.generations().get(0).resolution()).isEqualTo(CREATED);
+        assertGenerationCounts(1, 1);
+    }
+
+    @Test
+    void generationFailureRollsBackRequestRecipientsIdentityAndEarlierVoice() {
+        jdbc.execute("ALTER TABLE message_audio_summary_generation ADD CONSTRAINT test_reject_s CHECK (voice_type <> 'S')");
+        try {
+            assertThatThrownBy(() -> repository.create(bothVoices(), A, bothAssessments()))
+                    .isInstanceOfSatisfying(AudioSummaryRequestException.class,
+                            ex -> assertThat(ex.reason()).isEqualTo(AudioSummaryRequestException.Reason.PERSISTENCE_UNAVAILABLE));
+            assertCounts(0, 0, 0);
+            assertGenerationCounts(0, 0);
+        } finally {
+            jdbc.execute("ALTER TABLE message_audio_summary_generation DROP CONSTRAINT test_reject_s");
+        }
+    }
+
+    @Test
+    void concurrentRetriesOfExistingFailedExecutionAllocateOnlyOneNewAttempt() throws Exception {
+        var request = request("ucware", "r-1", "t-1", "m-1");
+        repository.create(request, D, ASSESSMENTS);
+        jdbc.update("UPDATE message_audio_summary_generation SET status = 'FAILED', file_status = 'FAILED'");
+        int count = 6;
+        var executor = Executors.newFixedThreadPool(count);
+        var ready = new CountDownLatch(count);
+        var start = new CountDownLatch(1);
+        List<Future<CreationResult>> tasks = new ArrayList<>();
+        try {
+            for (int i = 0; i < count; i++) {
+                tasks.add(executor.submit(() -> {
+                    ready.countDown();
+                    if (!start.await(10, TimeUnit.SECONDS)) { throw new IllegalStateException("Start timed out"); }
+                    return repository.create(request, D, ASSESSMENTS);
+                }));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            List<CreationResult> results = new ArrayList<>();
+            for (var task : tasks) { results.add(task.get(15, TimeUnit.SECONDS)); }
+            assertThat(results.stream().flatMap(r -> r.generations().stream())
+                    .filter(g -> g.resolution() == CREATED).count()).isEqualTo(1);
+            assertThat(results.stream().flatMap(r -> r.generations().stream())
+                    .map(g -> g.generation().generationId()).distinct()).hasSize(1);
+            assertThat(results).allSatisfy(r -> assertThat(r.generations().get(0).generation().attempt()).isEqualTo(2));
+            assertGenerationCounts(2, 1);
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private void seedGeneration(String tenantId, String id, AudioSummaryVoiceType type, String spec,
+            String status, String fileStatus, String fileRef, Integer validSeconds) {
+        var validUntil = validSeconds == null ? null
+                : java.time.OffsetDateTime.ofInstant(repository.currentTime().plusSeconds(validSeconds), java.time.ZoneOffset.UTC);
+        jdbc.update("""
+                INSERT INTO message_audio_summary_generation
+                    (tenant_id, generation_id, source_type, source_ref, voice_type, specification_version,
+                     attempt, status, file_status, availability, file_ref, valid_until)
+                VALUES (?, ?, 'MESSAGE', 'm-1', ?, ?, 1, ?, ?, ?, ?, ?)
+                """, tenantId, id, type.name(), spec, status, fileStatus,
+                status.equals("COMPLETED") ? "AVAILABLE" : "NOT_READY", fileRef, validUntil);
+    }
+
+    private LabelTriggeredAudioSummaryRequest bothVoices() {
+        return new LabelTriggeredAudioSummaryRequest("r-1", "t-1", "ucware", "LABEL_MATCHED",
+                new SourceRef("MESSAGE", "m-1"), List.of(
+                        new Recipient("user-1", D, List.of("label-1"), List.of("label-1")),
+                        new Recipient("user-2", S, List.of("label-1"), List.of("label-1"))),
+                NOW, NOW.plusSeconds(300), A);
+    }
+
+    private List<RecipientAssessment> bothAssessments() {
+        return List.of(new RecipientAssessment("user-1", true, null), new RecipientAssessment("user-2", true, null));
+    }
+
+    private void assertGenerationCounts(int generations, int links) {
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_generation", Integer.class)).isEqualTo(generations);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_request_audio", Integer.class)).isEqualTo(links);
     }
 
     private void assertConflict(LabelTriggeredAudioSummaryRequest request) {

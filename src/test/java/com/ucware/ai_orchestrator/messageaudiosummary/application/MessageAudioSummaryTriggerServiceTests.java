@@ -47,7 +47,7 @@ class MessageAudioSummaryTriggerServiceTests {
         when(repository.create(any(), any(), anyList())).thenAnswer(invocation ->
                 new AudioSummaryRepository.CreationResult(true, new AudioSummaryLifecycle(
                         invocation.getArgument(0), AudioSummaryLifecycle.Status.DETECTED,
-                        invocation.getArgument(1), invocation.getArgument(2), NOW)));
+                        invocation.getArgument(1), invocation.getArgument(2), NOW), List.of()));
     }
 
     @Test
