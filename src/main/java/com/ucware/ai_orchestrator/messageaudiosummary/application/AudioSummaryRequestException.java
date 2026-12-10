@@ -4,7 +4,7 @@ public class AudioSummaryRequestException extends RuntimeException {
 
     public enum Reason {
         SOURCE_NOT_FOUND, TENANT_NOT_ALLOWED, CONTRACT_CONFLICT, SOURCE_UNAVAILABLE,
-        POLICY_UNAVAILABLE, PERSISTENCE_UNAVAILABLE
+        POLICY_UNAVAILABLE, PERSISTENCE_UNAVAILABLE, EXECUTION_NOT_FOUND
     }
 
     private final Reason reason;

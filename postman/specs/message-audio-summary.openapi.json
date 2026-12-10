@@ -1,0 +1,990 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Message Audio Summary — proposed Omni integration v1",
+    "version": "2.0.0"
+  },
+  "paths": {
+    "/ai/v1/message-audio-summary/generate": {
+      "post": {
+        "operationId": "startMessageAudioSummary",
+        "description": "v2 chunked generation. Existing path retained. D+S missing => A once; cached/running voices excluded. Message context includes message_ref/subject/body/body_format. Profiles and shared SpeechParts reuse across separate executions are deferred to Omni.",
+        "parameters": [
+          {
+            "name": "X-Tenant-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartRequest"
+              },
+              "example": {
+                "execution_id": "execution-1",
+                "tenant_id": "ucware",
+                "task_type": "MESSAGE_AUDIO_SUMMARY",
+                "contract_version": 2,
+                "input": {
+                  "request_id": "request-1",
+                  "type": "MESSAGE",
+                  "message": {
+                    "message_ref": "message-1",
+                    "subject": "API 테스트",
+                    "body": "테스트를 오후 3시까지 완료하고 회신해 주세요.",
+                    "body_format": "TEXT"
+                  },
+                  "voice": {
+                    "type": "A"
+                  },
+                  "audio_options": {
+                    "language": "ko",
+                    "format": "wav"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted asynchronous execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Execution input conflict",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ai/v1/message-audio-summary/executions/{executionId}": {
+      "get": {
+        "operationId": "getMessageAudioSummaryExecution",
+        "parameters": [
+          {
+            "name": "executionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Tenant-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cumulative v2 snapshot: full immutable uiParts, all prepared chunks and per-voice terminal states. Final synchronization must finish before Orchestrator stops polling.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Execution not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/message-audio-summaries/execution-results": {
+      "post": {
+        "operationId": "receiveMessageAudioSummaryResult",
+        "description": "v2 callback; existing path retained. Header X-Tenant-Id must equal tenantId. SCRIPT_READY/PART_READY use RUNNING, COMPLETED uses SUCCEEDED, FAILED/CANCELLED match status. Duplicate/late events cannot overwrite results; conflicting immutable data returns 409. Trusted internal ingress boundary required.",
+        "parameters": [
+          {
+            "name": "X-Tenant-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Callback"
+              },
+              "example": {
+                "eventId": "event-script-1",
+                "tenantId": "ucware",
+                "executionId": "execution-1",
+                "taskType": "MESSAGE_AUDIO_SUMMARY",
+                "contractVersion": 2,
+                "eventType": "SCRIPT_READY",
+                "status": "RUNNING",
+                "result": {
+                  "messageRef": "message-1",
+                  "uiParts": [
+                    {
+                      "chunkIndex": 0,
+                      "uiText": "API 테스트를 오후 3시까지 완료해 주세요."
+                    },
+                    {
+                      "chunkIndex": 1,
+                      "uiText": "테스트 결과를 회신해 주세요."
+                    }
+                  ],
+                  "audio": []
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Acknowledged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "applied"
+                  ],
+                  "properties": {
+                    "applied": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed callback or tenant mismatch",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown execution in tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Execution/result correlation mismatch",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Storage unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/test/message-audio-summaries/label-triggered": {
+      "post": {
+        "operationId": "testLabelTriggeredMessageAudioSummary",
+        "description": "Opt-in production test endpoint. Separate X-Test-Api-Key required. Persists supplied message and uses existing policy, acceptance, Omni execution and callback flows. Server derives a reserved test-message UUID from tenant + supplied sourceRef.ref; returned sourceRef is internal, retry with original input. Same source with changed subject/body/format/recipient set returns 409. Request and trigger IDs share the existing acceptance namespace; use test-specific IDs. Message owner is never called for reserved references. Disabled by default. Rejected requests can retain supplied test messages.",
+        "security": [
+          {
+            "TestApiKey": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestLabelTriggeredRequest"
+              },
+              "example": {
+                "requestId": "test-request-001",
+                "triggerId": "test-trigger-001",
+                "tenantId": "ucware",
+                "triggerType": "LABEL_MATCHED",
+                "sourceRef": {
+                  "type": "MESSAGE",
+                  "ref": "test-source-001"
+                },
+                "recipients": [
+                  {
+                    "userId": "kipo3195@ucware",
+                    "voiceType": "D",
+                    "matchedLabelIds": [
+                      "label-001"
+                    ],
+                    "eligibleLabelIds": [
+                      "label-001"
+                    ]
+                  }
+                ],
+                "occurredAt": "2026-12-10T05:00:00Z",
+                "expiresAt": "2026-12-10T05:05:00Z",
+                "audioOptions": {
+                  "voiceType": "D"
+                },
+                "message": {
+                  "subject": "테스트 쪽지",
+                  "body": "내일 오전 10시에 회의가 있습니다.",
+                  "bodyFormat": "TEXT"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing acceptance, policy rejection or expired request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestLabelTriggeredResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "New acceptance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestLabelTriggeredResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing or invalid X-Test-Api-Key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Immutable test message or acceptance identity conflict",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Policy or persistence unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Message": {
+        "type": "object",
+        "required": [
+          "message_ref",
+          "body",
+          "body_format"
+        ],
+        "properties": {
+          "message_ref": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Original message identifier returned as result.messageRef."
+          },
+          "subject": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1
+          },
+          "body_format": {
+            "type": "string",
+            "enum": [
+              "HTML",
+              "TEXT"
+            ]
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      },
+      "Voice": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "D",
+              "S",
+              "A"
+            ]
+          }
+        },
+        "description": "Sender profile/consent fields are deferred. Orchestrator sends only type."
+      },
+      "AudioOptions": {
+        "type": "object",
+        "required": [
+          "language",
+          "format"
+        ],
+        "properties": {
+          "language": {
+            "type": "string",
+            "enum": [
+              "ko"
+            ]
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "wav"
+            ]
+          }
+        }
+      },
+      "Input": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "type",
+          "message",
+          "voice",
+          "audio_options"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "MESSAGE"
+            ]
+          },
+          "message": {
+            "$ref": "#/components/schemas/Message"
+          },
+          "voice": {
+            "$ref": "#/components/schemas/Voice"
+          },
+          "audio_options": {
+            "$ref": "#/components/schemas/AudioOptions"
+          }
+        }
+      },
+      "StartRequest": {
+        "type": "object",
+        "required": [
+          "execution_id",
+          "tenant_id",
+          "task_type",
+          "contract_version",
+          "input"
+        ],
+        "properties": {
+          "execution_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tenant_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "task_type": {
+            "type": "string",
+            "enum": [
+              "MESSAGE_AUDIO_SUMMARY"
+            ]
+          },
+          "contract_version": {
+            "type": "integer",
+            "enum": [
+              2
+            ]
+          },
+          "input": {
+            "$ref": "#/components/schemas/Input"
+          }
+        }
+      },
+      "UiPart": {
+        "type": "object",
+        "required": [
+          "chunkIndex",
+          "uiText"
+        ],
+        "properties": {
+          "chunkIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uiText": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "Chunk": {
+        "type": "object",
+        "required": [
+          "chunkIndex",
+          "chunkRef",
+          "format",
+          "durationMs",
+          "sizeBytes",
+          "expiresAt"
+        ],
+        "properties": {
+          "chunkIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunkRef": {
+            "type": "string",
+            "minLength": 1
+          },
+          "format": {
+            "type": "string",
+            "minLength": 1
+          },
+          "durationMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AudioResult": {
+        "type": "object",
+        "required": [
+          "requestedVoiceType",
+          "voiceType",
+          "audioRef",
+          "status",
+          "chunks"
+        ],
+        "properties": {
+          "requestedVoiceType": {
+            "type": "string",
+            "enum": [
+              "D",
+              "S"
+            ]
+          },
+          "voiceType": {
+            "type": "string",
+            "enum": [
+              "D",
+              "S"
+            ]
+          },
+          "audioRef": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "RUNNING",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED"
+            ]
+          },
+          "chunks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Chunk"
+            }
+          },
+          "voiceProfileVersion": {
+            "type": "string",
+            "minLength": 1
+          },
+          "failureReason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "description": "audioRef is immutable per voice/generation attempt. PART_READY carries incremental chunks. SUCCEEDED must carry the complete chunk list matching the immutable UI script. FAILED requires a safe failureReason. Voice fallback is deferred."
+      },
+      "Result": {
+        "type": "object",
+        "required": [
+          "messageRef"
+        ],
+        "properties": {
+          "messageRef": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uiParts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UiPart"
+            }
+          },
+          "audio": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AudioResult"
+            }
+          }
+        },
+        "description": "uiParts, when present and nonempty, is the complete immutable contiguous script from chunkIndex 0; ttsText is private to Omni. Status is cumulative, callbacks may omit unchanged script and include incremental chunks."
+      },
+      "ExecutionResult": {
+        "type": "object",
+        "required": [
+          "executionId",
+          "taskType",
+          "contractVersion",
+          "status"
+        ],
+        "properties": {
+          "executionId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "taskType": {
+            "type": "string",
+            "enum": [
+              "MESSAGE_AUDIO_SUMMARY"
+            ]
+          },
+          "contractVersion": {
+            "type": "integer",
+            "enum": [
+              2
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACCEPTED",
+              "RUNNING",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED",
+              "UNKNOWN",
+              "NOT_FOUND"
+            ]
+          },
+          "result": {
+            "$ref": "#/components/schemas/Result"
+          },
+          "failureReason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "description": "Terminal result snapshots contain all requested voices with terminal status. SUCCEEDED requires result and complete script/chunks. FAILED requires a safe failureReason. An execution failure without result fails only unfinished voices; successful voices remain valid."
+      },
+      "Callback": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ExecutionResult"
+          },
+          {
+            "type": "object",
+            "required": [
+              "eventId",
+              "tenantId",
+              "eventType"
+            ],
+            "properties": {
+              "eventId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tenantId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "eventType": {
+                "type": "string",
+                "enum": [
+                  "SCRIPT_READY",
+                  "PART_READY",
+                  "COMPLETED",
+                  "FAILED",
+                  "CANCELLED"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "TestLabelTriggeredRequest": {
+        "type": "object",
+        "required": [
+          "requestId",
+          "triggerId",
+          "tenantId",
+          "triggerType",
+          "sourceRef",
+          "recipients",
+          "occurredAt",
+          "expiresAt",
+          "audioOptions",
+          "message"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "triggerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "tenantId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "triggerType": {
+            "type": "string",
+            "enum": [
+              "LABEL_MATCHED"
+            ]
+          },
+          "sourceRef": {
+            "type": "object",
+            "required": [
+              "type",
+              "ref"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "MESSAGE"
+                ]
+              },
+              "ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              }
+            }
+          },
+          "recipients": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "userId",
+                "voiceType",
+                "matchedLabelIds",
+                "eligibleLabelIds"
+              ],
+              "properties": {
+                "userId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 100
+                },
+                "voiceType": {
+                  "type": "string",
+                  "enum": [
+                    "D",
+                    "S"
+                  ]
+                },
+                "matchedLabelIds": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  }
+                },
+                "eligibleLabelIds": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "description": "Non-empty subset of matchedLabelIds."
+                }
+              }
+            }
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "After occurredAt; expired requests return REJECTED."
+          },
+          "audioOptions": {
+            "type": "object",
+            "required": [
+              "voiceType"
+            ],
+            "properties": {
+              "voiceType": {
+                "type": "string",
+                "enum": [
+                  "D",
+                  "S",
+                  "A"
+                ],
+                "description": "Aggregate of recipient voice types."
+              }
+            }
+          },
+          "message": {
+            "type": "object",
+            "required": [
+              "body",
+              "bodyFormat"
+            ],
+            "properties": {
+              "subject": {
+                "type": "string",
+                "nullable": true
+              },
+              "body": {
+                "type": "string",
+                "minLength": 1
+              },
+              "bodyFormat": {
+                "type": "string",
+                "enum": [
+                  "HTML",
+                  "TEXT"
+                ]
+              }
+            }
+          },
+          "userId": {
+            "nullable": true,
+            "description": "Omit or set to null; non-null values are rejected.",
+            "type": "string",
+            "enum": [
+              null
+            ]
+          },
+          "routingRef": {
+            "nullable": true,
+            "description": "Omit or set to null; non-null values are rejected.",
+            "type": "string",
+            "enum": [
+              null
+            ]
+          }
+        },
+        "description": "Original label-triggered fields plus supplied message. IDs must have no surrounding whitespace or control characters. userIds must be unique. Test messages are immutable per tenant and supplied sourceRef.ref."
+      },
+      "TestLabelTriggeredResponse": {
+        "type": "object",
+        "required": [
+          "requestId",
+          "triggerId",
+          "outcome",
+          "eligibleRecipientCount",
+          "sourceRef"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "triggerId": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "CREATED",
+              "EXISTING",
+              "REJECTED"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "nullable": true
+          },
+          "requiredVoiceType": {
+            "type": "string",
+            "enum": [
+              "D",
+              "S",
+              "A"
+            ],
+            "nullable": true
+          },
+          "eligibleRecipientCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sourceRef": {
+            "type": "object",
+            "required": [
+              "type",
+              "ref"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "MESSAGE"
+                ]
+              },
+              "ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              }
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "TestApiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Test-Api-Key"
+      }
+    }
+  }
+}

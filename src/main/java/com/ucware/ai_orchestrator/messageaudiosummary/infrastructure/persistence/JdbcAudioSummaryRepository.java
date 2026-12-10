@@ -14,6 +14,7 @@ import java.util.UUID;
 
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -22,6 +23,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ucware.ai_orchestrator.messageaudiosummary.application.AudioSummaryRequestException;
+import com.ucware.ai_orchestrator.messageaudiosummary.application.AudioSummaryWorkAvailable;
 import com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummaryRepository;
 import com.ucware.ai_orchestrator.messageaudiosummary.domain.AudioSummaryGeneration;
 import com.ucware.ai_orchestrator.messageaudiosummary.domain.AudioSummaryLifecycle;
@@ -35,12 +37,14 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
     private final JdbcClient jdbc;
     private final TransactionTemplate transactions;
     private final ObjectMapper objectMapper;
+    private final ApplicationEventPublisher events;
 
     public JdbcAudioSummaryRepository(JdbcClient jdbc, PlatformTransactionManager transactionManager,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.transactions = new TransactionTemplate(transactionManager);
         this.objectMapper = objectMapper;
+        this.events = events;
     }
 
     @Override
@@ -60,6 +64,7 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
         // Resolve again in a fresh transaction so a failed insert is never reused.
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
+                // 콜백이 정상적으로 종료되었을 때 Spring이 자동으로 커밋을 수행
                 return transactions.execute(status -> createInTransaction(request, requiredVoiceType, recipients));
             } catch (DuplicateKeyException exception) {
                 if (attempt == 1) {
@@ -150,9 +155,11 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
                 .param("tenantId", tenantId).param("requestId", requestId).query(String.class).single();
         AudioSummaryLifecycle lifecycle = load(tenantId, requestId);
         Instant now = currentTime();
+
         List<AudioSummaryVoiceType> types = lifecycle.requiredVoiceType() == AudioSummaryVoiceType.A
                 ? List.of(AudioSummaryVoiceType.D, AudioSummaryVoiceType.S)
                 : List.of(lifecycle.requiredVoiceType());
+
         List<GenerationResolution> resolutions = new ArrayList<>();
         for (AudioSummaryVoiceType type : types) {
             var source = lifecycle.request().sourceRef();
@@ -176,6 +183,12 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
             linkGeneration(tenantId, requestId, generation);
             resolutions.add(new GenerationResolution(generation, resolution));
         }
+        if (resolutions.stream().anyMatch(value -> value.generation().status() == AudioSummaryGeneration.Status.QUEUED)) {
+            // 이벤트 발행
+            // 전달한 객체의 타입과 호환되는 파라미터를 가진 @TransactionalEventListener 메서드를 Spring이 찾아 처리
+            // AudioSummaryAfterCommitDispatcher의 onWorkAvailable
+            events.publishEvent(new AudioSummaryWorkAvailable(tenantId, lifecycle.request().sourceRef()));
+        }
         return new CreationResult(created, lifecycle, resolutions);
     }
 
@@ -183,7 +196,8 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
             LabelTriggeredAudioSummaryRequest.SourceRef source, AudioSummaryVoiceType type) {
         return jdbc.sql("""
                         SELECT generation_id, voice_type, specification_version, attempt, status,
-                               file_status, availability, omni_execution_id, file_ref, valid_until
+                               file_status, availability, omni_execution_id, file_ref, valid_until,
+                               audio_ref, generation_finished, result_synchronized
                         FROM message_audio_summary_generation
                         WHERE tenant_id = :tenantId AND source_type = :sourceType AND source_ref = :sourceRef
                           AND voice_type = :voiceType AND specification_version = :specificationVersion
@@ -243,7 +257,8 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
                 AudioSummaryGeneration.FileStatus.valueOf(rs.getString("file_status")),
                 AudioSummaryGeneration.Availability.valueOf(rs.getString("availability")),
                 rs.getString("omni_execution_id"), rs.getString("file_ref"),
-                validUntil == null ? null : instant(validUntil));
+                validUntil == null ? null : instant(validUntil), rs.getString("audio_ref"),
+                rs.getBoolean("generation_finished"), rs.getBoolean("result_synchronized"));
     }
 
     private void insertIdentity(LabelTriggeredAudioSummaryRequest request, String canonicalRequestId) {

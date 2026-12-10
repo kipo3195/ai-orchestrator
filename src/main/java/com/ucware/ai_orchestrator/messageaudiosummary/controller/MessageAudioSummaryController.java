@@ -10,6 +10,8 @@ import com.ucware.ai_orchestrator.messageaudiosummary.domain.LabelTriggeredAudio
 import com.ucware.ai_orchestrator.messageaudiosummary.domain.LabelTriggeredAudioSummaryRequest.Recipient;
 import com.ucware.ai_orchestrator.messageaudiosummary.domain.LabelTriggeredAudioSummaryRequest.SourceRef;
 
+import com.ucware.ai_orchestrator.messageaudiosummary.domain.TestAudioSummarySource;
+
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
@@ -35,6 +37,9 @@ public class MessageAudioSummaryController {
     @PostMapping("/label-triggered")
     public ResponseEntity<LabelTriggeredGenerationResponse> requestLabelTriggeredGeneration(
             @Valid @RequestBody LabelTriggeredGenerationRequest request) {
+        if (TestAudioSummarySource.isTest(request.sourceRef().ref())) {
+            throw new IllegalArgumentException("Test messages require the test endpoint");
+        }
         AudioSummaryOperationResult result = handleLabelTriggeredAudioSummary.handle(request.toDomain());
         var response = LabelTriggeredGenerationResponse.from(result, request);
         return result.outcome() == AudioSummaryOperationResult.Outcome.CREATED

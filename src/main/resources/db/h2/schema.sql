@@ -218,7 +218,10 @@ CREATE TABLE IF NOT EXISTS message_audio_summary_generation (
     CONSTRAINT ck_audio_summary_availability CHECK
         (availability IN ('NOT_READY', 'PARTIALLY_AVAILABLE', 'AVAILABLE', 'UNAVAILABLE')),
     omni_execution_id VARCHAR(200),
-    file_ref VARCHAR(1000),
+    file_ref VARCHAR(1000), -- legacy whole-file reference; v2 uses audio_ref and audio_chunk
+    audio_ref VARCHAR(200),
+    generation_finished BOOLEAN NOT NULL DEFAULT FALSE,
+    result_synchronized BOOLEAN NOT NULL DEFAULT FALSE,
     valid_until TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -237,4 +240,98 @@ CREATE TABLE IF NOT EXISTS message_audio_summary_request_audio (
         REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE,
     CONSTRAINT fk_audio_summary_audio_generation FOREIGN KEY (tenant_id, generation_id)
         REFERENCES message_audio_summary_generation (tenant_id, generation_id)
+);
+
+
+-- Shared summary text, independent of D/S audio artifacts. Retain previous attempts.
+CREATE TABLE IF NOT EXISTS message_audio_summary_text (
+    tenant_id VARCHAR(100) NOT NULL,
+    summary_id VARCHAR(36) NOT NULL,
+    request_id VARCHAR(100) NOT NULL,
+    source_type VARCHAR(40) NOT NULL,
+    source_ref VARCHAR(200) NOT NULL,
+    specification_version VARCHAR(40) NOT NULL,
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    status VARCHAR(40) NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED')),
+    omni_execution_id VARCHAR(200),
+    summary_text TEXT,
+    valid_until TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, summary_id),
+    CONSTRAINT uq_audio_summary_text_attempt UNIQUE
+        (tenant_id, source_type, source_ref, specification_version, attempt),
+    CONSTRAINT fk_audio_summary_text_request FOREIGN KEY (tenant_id, request_id)
+        REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE
+);
+
+-- Persist immutable Omni requests for correlation and safe recovery.
+CREATE TABLE IF NOT EXISTS message_audio_summary_execution (
+    tenant_id VARCHAR(100) NOT NULL,
+    execution_id VARCHAR(200) NOT NULL,
+    generation_id VARCHAR(36) NOT NULL,
+    summary_id VARCHAR(36), -- legacy v1 only
+    contract_version INTEGER NOT NULL DEFAULT 2,
+    request_payload CLOB NOT NULL,
+    status VARCHAR(40) NOT NULL CHECK (status IN ('RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED')),
+    next_poll_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, execution_id),
+    CONSTRAINT uq_audio_summary_execution_generation UNIQUE (tenant_id, generation_id),
+    CONSTRAINT fk_audio_summary_execution_generation FOREIGN KEY (tenant_id, generation_id)
+        REFERENCES message_audio_summary_generation (tenant_id, generation_id) ON DELETE CASCADE
+);
+
+-- One execution may generate both D and S; each generation has one logical audio result.
+CREATE TABLE IF NOT EXISTS message_audio_summary_execution_audio (
+    tenant_id VARCHAR(100) NOT NULL,
+    execution_id VARCHAR(200) NOT NULL,
+    generation_id VARCHAR(36) NOT NULL,
+    requested_voice_type VARCHAR(1) NOT NULL CHECK (requested_voice_type IN ('D', 'S')),
+    voice_type VARCHAR(1),
+    audio_ref VARCHAR(200),
+    voice_profile_version VARCHAR(200),
+    status VARCHAR(40) NOT NULL DEFAULT 'RUNNING' CHECK (status IN ('RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED')),
+    failure_reason VARCHAR(200),
+    PRIMARY KEY (tenant_id, execution_id, requested_voice_type),
+    CONSTRAINT uq_audio_summary_execution_audio_generation UNIQUE (tenant_id, generation_id),
+    CONSTRAINT uq_audio_summary_logical_audio UNIQUE (tenant_id, audio_ref),
+    CONSTRAINT fk_audio_summary_execution_audio_execution FOREIGN KEY (tenant_id, execution_id)
+        REFERENCES message_audio_summary_execution (tenant_id, execution_id) ON DELETE CASCADE,
+    CONSTRAINT fk_audio_summary_execution_audio_generation FOREIGN KEY (tenant_id, generation_id)
+        REFERENCES message_audio_summary_generation (tenant_id, generation_id) ON DELETE CASCADE
+);
+
+-- UI text is immutable per execution/part. ttsText belongs exclusively to Omni.
+CREATE TABLE IF NOT EXISTS message_audio_summary_ui_part (
+    tenant_id VARCHAR(100) NOT NULL,
+    execution_id VARCHAR(200) NOT NULL,
+    chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+    ui_text TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, execution_id, chunk_index),
+    CONSTRAINT fk_audio_summary_ui_part_execution FOREIGN KEY (tenant_id, execution_id)
+        REFERENCES message_audio_summary_execution (tenant_id, execution_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS message_audio_summary_audio_chunk (
+    tenant_id VARCHAR(100) NOT NULL,
+    generation_id VARCHAR(36) NOT NULL,
+    chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+    chunk_ref VARCHAR(1000) NOT NULL,
+    format VARCHAR(40) NOT NULL,
+    duration_ms BIGINT NOT NULL CHECK (duration_ms >= 0),
+    size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    PRIMARY KEY (tenant_id, generation_id, chunk_index),
+    CONSTRAINT fk_audio_summary_chunk_generation FOREIGN KEY (tenant_id, generation_id)
+        REFERENCES message_audio_summary_generation (tenant_id, generation_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS message_audio_summary_test_message (
+    tenant_id VARCHAR(100) NOT NULL,
+    message_ref VARCHAR(200) NOT NULL,
+    message_payload CLOB NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    PRIMARY KEY (tenant_id, message_ref)
 );

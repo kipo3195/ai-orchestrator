@@ -1,0 +1,5 @@
+$kind: collection
+name: Message Audio Summary Test API
+variables:
+  - key: base_url
+    value: 'http://127.0.0.1:8099'

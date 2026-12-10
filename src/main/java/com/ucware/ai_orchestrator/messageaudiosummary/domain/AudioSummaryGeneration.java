@@ -12,10 +12,20 @@ public record AudioSummaryGeneration(
         Availability availability,
         String omniExecutionId,
         String fileRef,
-        Instant validUntil) {
+        Instant validUntil,
+        String audioRef,
+        boolean generationFinished,
+        boolean resultSynchronized) {
 
     // Bump when the generation specification changes. A means D + S, never an artifact type.
-    public static final String SPECIFICATION_VERSION = "v1";
+    public static final String SPECIFICATION_VERSION = "v2";
+
+    public AudioSummaryGeneration(String generationId, AudioSummaryVoiceType voiceType, String specificationVersion,
+            int attempt, Status status, FileStatus fileStatus, Availability availability, String omniExecutionId,
+            String fileRef, Instant validUntil) {
+        this(generationId, voiceType, specificationVersion, attempt, status, fileStatus, availability,
+                omniExecutionId, fileRef, validUntil, null, false, false);
+    }
 
     public enum Status { QUEUED, RUNNING, COMPLETED, FAILED }
 
@@ -27,7 +37,7 @@ public record AudioSummaryGeneration(
     public boolean reusableAt(Instant now) {
         return availability == Availability.AVAILABLE
                 && status == Status.COMPLETED && fileStatus == FileStatus.STORED
-                && fileRef != null && !fileRef.isBlank()
+                && audioRef != null && !audioRef.isBlank() && generationFinished && resultSynchronized
                 && validUntil != null && validUntil.isAfter(now);
     }
 

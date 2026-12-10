@@ -1,0 +1,59 @@
+$kind: http-request
+method: POST
+url: '{{base_url}}/api/v1/test/message-audio-summaries/label-triggered'
+headers:
+  Content-Type: application/json
+  X-Test-Api-Key: '{{test_api_key}}'
+body:
+  type: json
+  content: |-
+    {
+      "requestId": "{{request_id}}",
+      "triggerId": "{{trigger_id}}",
+      "tenantId": "ucware",
+      "triggerType": "LABEL_MATCHED",
+      "sourceRef": {
+        "type": "MESSAGE",
+        "ref": "{{source_ref}}"
+      },
+      "recipients": [
+        {
+          "userId": "kipo3195@ucware",
+          "voiceType": "D",
+          "matchedLabelIds": [
+            "label-001"
+          ],
+          "eligibleLabelIds": [
+            "label-001"
+          ]
+        }
+      ],
+      "occurredAt": "{{occurred_at}}",
+      "expiresAt": "{{expires_at}}",
+      "audioOptions": {
+        "voiceType": "D"
+      },
+      "message": {
+        "subject": "테스트 쪽지",
+        "body": "내일 오전 10시에 회의가 있습니다.",
+        "bodyFormat": "TEXT"
+      }
+    }
+scripts:
+  - type: beforeRequest
+    code: |-
+      const id = pm.variables.replaceIn('{{$guid}}');
+      pm.variables.set('request_id', 'test-request-' + id);
+      pm.variables.set('trigger_id', 'test-trigger-' + id);
+      pm.variables.set('source_ref', 'test-source-' + id);
+      pm.variables.set('occurred_at', new Date().toISOString());
+      pm.variables.set('expires_at', new Date(Date.now() + 300000).toISOString());
+  - type: afterResponse
+    code: |-
+      pm.test('New test acceptance', () => {
+        pm.response.to.have.status(202);
+        pm.expect(pm.response.json().outcome).to.eql('CREATED');
+      });
+      pm.test('Reserved source reference', () => {
+        pm.expect(pm.response.json().sourceRef.ref).to.match(/^test-message:/);
+      });

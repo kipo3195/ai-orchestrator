@@ -24,9 +24,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ucware.ai_orchestrator.global.infrastructure.http.ServiceApiKeyProperties;
 import com.ucware.ai_orchestrator.messageaudiosummary.application.AudioSummaryRequestException;
 import com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummarySourceQuery;
+import com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummaryExecutionGateway;
 import com.ucware.ai_orchestrator.messageaudiosummary.infrastructure.config.AudioSummaryQueryProperties;
+import com.ucware.ai_orchestrator.messageaudiosummary.domain.TestAudioSummarySource;
 
-@Component
+@Component("messageOwnerAudioSummarySourceQuery")
 @ConditionalOnProperty(prefix = "message-audio-summary.message-query", name = "base-url")
 public class WebSocketServiceAudioSummarySourceQuery implements AudioSummarySourceQuery {
 
@@ -92,7 +94,47 @@ public class WebSocketServiceAudioSummarySourceQuery implements AudioSummarySour
         return recipients;
     }
 
+    @Override
+    public AudioSummaryExecutionGateway.Message findContent(String tenantId, String messageRef,
+            List<String> recipientIds) {
+        if (!properties.tenantId().equals(tenantId)) {
+            throw new AudioSummaryRequestException(TENANT_NOT_ALLOWED);
+        }
+        if (recipientIds.isEmpty()) {
+            throw new IllegalArgumentException("At least one recipient is required");
+        }
+        JsonNode rows = queryMessage(messageRef, recipientIds.get(0));
+        if (rows.isEmpty()) {
+            throw new AudioSummaryRequestException(SOURCE_NOT_FOUND);
+        }
+        JsonNode first = rows.get(0);
+        Set<String> recipients = readRecipientIds(first, messageRef);
+        if (!recipients.containsAll(recipientIds)) {
+            throw new AudioSummaryRequestException(SOURCE_UNAVAILABLE);
+        }
+        JsonNode body = first.path(properties.bodyField());
+        JsonNode subject = first.path(properties.subjectField());
+        if (!body.isTextual() || body.textValue().isBlank()
+                || (!subject.isMissingNode() && !subject.isNull() && !subject.isTextual())) {
+            throw new AudioSummaryRequestException(SOURCE_UNAVAILABLE);
+        }
+        for (JsonNode row : rows) {
+            if ("Y".equals(row.path("retrieved_flag").asText())
+                    || !recipients.equals(readRecipientIds(row, messageRef))
+                    || !body.equals(row.path(properties.bodyField()))
+                    || !subject.equals(row.path(properties.subjectField()))) {
+                throw new AudioSummaryRequestException(SOURCE_UNAVAILABLE);
+            }
+        }
+        return new AudioSummaryExecutionGateway.Message(messageRef, subject.isTextual() ? subject.textValue() : null,
+                body.textValue(), properties.bodyFormat());
+    }
+
     private JsonNode queryMessage(String messageRef, String actingUserId) {
+        // Pending test work must never fall back to Message owner after the test API is disabled.
+        if (TestAudioSummarySource.isTest(messageRef)) {
+            throw new AudioSummaryRequestException(SOURCE_UNAVAILABLE);
+        }
         long startedAt = System.nanoTime();
         try {
             HttpRequest request = apiKey.applyTo(HttpRequest.newBuilder(queryUri)

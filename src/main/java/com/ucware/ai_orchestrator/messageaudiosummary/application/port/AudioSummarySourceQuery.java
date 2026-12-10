@@ -9,6 +9,11 @@ public interface AudioSummarySourceQuery {
     // Empty only when the owner confirms that the source does not exist.
     Optional<SourceAccess> findMessage(String tenantId, String messageRef, List<String> recipientIds);
 
+    default AudioSummaryExecutionGateway.Message findContent(String tenantId, String messageRef,
+            List<String> recipientIds) {
+        throw new UnsupportedOperationException("Message content lookup is not configured");
+    }
+
     record SourceAccess(String tenantId, String messageRef, Set<String> sourceRecipientIds) {
         public SourceAccess {
             sourceRecipientIds = Set.copyOf(sourceRecipientIds);

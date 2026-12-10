@@ -102,7 +102,7 @@ class MessageAudioSummaryControllerTests {
         when(handler.handle(any())).thenThrow(new AudioSummaryRequestException(reason,
                 new IllegalStateException("internal database password")));
         HttpStatus expected = switch (reason) {
-            case SOURCE_NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case SOURCE_NOT_FOUND, EXECUTION_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case TENANT_NOT_ALLOWED -> HttpStatus.FORBIDDEN;
             case CONTRACT_CONFLICT -> HttpStatus.CONFLICT;
             default -> HttpStatus.SERVICE_UNAVAILABLE;
