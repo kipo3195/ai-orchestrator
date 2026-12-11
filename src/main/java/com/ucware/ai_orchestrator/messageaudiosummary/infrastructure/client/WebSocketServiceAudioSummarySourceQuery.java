@@ -11,6 +11,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -62,10 +63,17 @@ public class WebSocketServiceAudioSummarySourceQuery implements AudioSummarySour
             return Optional.empty();
         }
         Set<String> sourceRecipients = readRecipientIds(messages.get(0), messageRef);
+        String sendId = readSenderField(messages.get(0), "msg_send_id", 100);
+        String sendName = readSenderField(messages.get(0), "msg_send_name", 255);
         boolean recalled = false;
         for (JsonNode message : messages) {
             if (!sourceRecipients.equals(readRecipientIds(message, messageRef))) {
                 logger.warn("his_note MSG_INFO rejected. messageRef={}, reason=INCONSISTENT_RECIPIENT_LIST", messageRef);
+                throw new AudioSummaryRequestException(SOURCE_UNAVAILABLE);
+            }
+            if (!Objects.equals(sendId, readSenderField(message, "msg_send_id", 100))
+                    || !Objects.equals(sendName, readSenderField(message, "msg_send_name", 255))) {
+                logger.warn("his_note MSG_INFO rejected. messageRef={}, reason=INCONSISTENT_SENDER", messageRef);
                 throw new AudioSummaryRequestException(SOURCE_UNAVAILABLE);
             }
             recalled |= "Y".equals(message.path("retrieved_flag").asText());
@@ -74,7 +82,16 @@ public class WebSocketServiceAudioSummarySourceQuery implements AudioSummarySour
         logger.info("his_note MSG_INFO recipients. messageRef={}, sourceRecipientCount={}, "
                         + "requestedRecipientCount={}, matchedRecipientCount={}, recalled={}",
                 messageRef, sourceRecipients.size(), recipientIds.size(), matchedCount, recalled);
-        return Optional.of(new SourceAccess(tenantId, messageRef, recalled ? Set.of() : sourceRecipients));
+        return Optional.of(new SourceAccess(tenantId, messageRef, recalled ? Set.of() : sourceRecipients, sendId, sendName));
+    }
+
+    private String readSenderField(JsonNode row, String field, int maxLength) {
+        JsonNode value = row.path(field);
+        if (value.isMissingNode() || value.isNull()) { return null; }
+        if (!value.isTextual() || value.textValue().length() > maxLength) {
+            throw new AudioSummaryRequestException(SOURCE_UNAVAILABLE);
+        }
+        return value.textValue().isBlank() ? null : value.textValue();
     }
 
     private Set<String> readRecipientIds(JsonNode message, String messageRef) {
@@ -86,7 +103,9 @@ public class WebSocketServiceAudioSummarySourceQuery implements AudioSummarySour
         }
         Set<String> recipients = new HashSet<>();
         // The owner stores TO/CC/BCC groups separated by CR, and IDs within each group by '|'.
-        for (String userId : value.textValue().split("[|\\r]")) {
+        // Some responses prefix CR with a backslash or store it as the literal sequence '\r'.
+        String recipientIds = value.textValue().replace("\\\r", "\r").replace("\\r", "\r");
+        for (String userId : recipientIds.split("[|\\r]")) {
             if (!userId.isEmpty()) {
                 recipients.add(userId);
             }

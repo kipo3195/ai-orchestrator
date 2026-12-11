@@ -121,12 +121,28 @@ AI 처리 결과를 사용자와 연결된 실시간 메신저 서비스 인스�
 
 기본 local 설정은 H2 메모리 DB입니다. 지속적으로 사용할 로컬 환경은 스키마를 준비한 H2 파일 DB 또는 MariaDB의 연결 정보를 지정합니다.
 
-로컬 Routing 설정은 예제 파일을 복사하고 대상 인스턴스 주소를 수정합니다. 기존 설정 파일이 있다면 필요한 값만 반영합니다.
+로컬 Client Ingress 설정은 예제 파일을 복사하고 대상 인스턴스 주소를 수정합니다. 기존 설정 파일이 있다면 필요한 값만 반영합니다.
 
 ```bash
-cp src/main/resources/config/result-router-local.example.properties \
-   src/main/resources/config/result-router-local.properties
+cp src/main/resources/config/client-ingress-local.example.properties \
+   src/main/resources/config/client-ingress-local.properties
 ```
+
+공통 주소·서비스 인증·HTTP 타임아웃은 `client-ingress.*`에서 관리합니다.
+
+```properties
+client-ingress.base-url=${CLIENT_INGRESS_BASE_URL:http://127.0.0.1:8081}
+client-ingress.owner-base-urls[realtime-1]=${client-ingress.base-url}
+client-ingress.delivery-path=${CLIENT_INGRESS_DELIVERY_PATH:/ai/deliveries}
+```
+
+기존 결과 전달은 연결의 owner 인스턴스 주소를 사용하고, 오디오 준비 통지는 공통 base-url을 사용합니다.
+오디오 준비 알림 경로는 delivery-path 뒤에 `/message-audio-summary/ready-notifications`를 붙입니다.
+여러 인스턴스는 owner-base-urls에 각각 주소를 지정할 수 있습니다.
+`CLIENT_INGRESS_API_KEY_HEADER`/`CLIENT_INGRESS_API_KEY`를 생략하면 기존 WS 서비스 키를 사용합니다.
+기존 외부 설정의 `result-router.delivery.owner-base-urls`는 `client-ingress.owner-base-urls`,
+`result-router.delivery.path`는 `client-ingress.delivery-path`, 타임아웃은 `client-ingress.connect-timeout`/
+`client-ingress.request-timeout`으로 옮겨야 합니다. 사용하지 않던 default-tenant-id 설정은 제거했습니다.
 
 설정을 마친 후 local Profile로 실행합니다.
 
@@ -143,7 +159,7 @@ cp src/main/resources/config/result-router-local.example.properties \
 | [application.properties](src/main/resources/application.properties) | 공통 설정 및 기능별 기본값 |
 | [application-local.properties](src/main/resources/application-local.properties) | 로컬 개발 환경 |
 | [application-prod.properties](src/main/resources/application-prod.properties) | 운영 환경 |
-| [Routing 설정 예제](src/main/resources/config/result-router-local.example.properties) | 로컬 실시간 서비스 인스턴스 주소 설정 |
+| [Client Ingress 설정 예제](src/main/resources/config/client-ingress-local.example.properties) | 로컬 실시간 서비스 인스턴스 주소 설정 |
 | [deploy/](deploy/) | Dockerfile 및 Compose 배포 파일 |
 
 주요 환경변수는 다음과 같습니다. 실제 주소와 인증 정보는 환경변수 또는 저장소 밖 설정 파일로 주입합니다.

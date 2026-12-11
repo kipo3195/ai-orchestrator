@@ -26,7 +26,7 @@ import com.ucware.ai_orchestrator.result.domain.DeliveryEvent;
 import com.ucware.ai_orchestrator.result.domain.DeliveryTarget;
 import com.ucware.ai_orchestrator.result.domain.LifecycleEvent;
 import com.ucware.ai_orchestrator.result.infrastructure.config.ConfiguredRealtimeInstanceEndpointResolver;
-import com.ucware.ai_orchestrator.result.infrastructure.config.ResultRouterProperties;
+import com.ucware.ai_orchestrator.global.infrastructure.http.ClientIngressProperties;
 
 @ExtendWith(OutputCaptureExtension.class)
 class RestResultDeliveryClientTests {
@@ -65,22 +65,17 @@ class RestResultDeliveryClientTests {
         server.start();
 
         try {
-            ResultRouterProperties properties = new ResultRouterProperties(
-                    "default",
-                    new ResultRouterProperties.Delivery(
-                            Map.of("realtime-2", URI.create(
-                                    "http://127.0.0.1:" + server.getAddress().getPort())),
-                            "/ai/deliveries",
-                            Duration.ofSeconds(1),
-                            Duration.ofSeconds(2)));
+            ClientIngressProperties properties = new ClientIngressProperties(
+                    URI.create("http://127.0.0.1:9"),
+                    Map.of("realtime-2", URI.create("http://127.0.0.1:" + server.getAddress().getPort())),
+                    "/ai/deliveries", Duration.ofSeconds(1), Duration.ofSeconds(2),
+                    new ServiceApiKeyProperties.ApiKey("X-Test-WS-Key", "test-ws-key"));
             RestResultDeliveryClient client = new RestResultDeliveryClient(
                     properties,
                     new ConfiguredRealtimeInstanceEndpointResolver(properties),
                     new ObjectMapper()
                             .findAndRegisterModules()
-                            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS),
-                    new ServiceApiKeyProperties(
-                            new ServiceApiKeyProperties.ApiKey("X-Test-WS-Key", "test-ws-key"), null));
+                            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS));
 
             client.deliver(
                     new DeliveryTarget("connection-1", "realtime-2"),

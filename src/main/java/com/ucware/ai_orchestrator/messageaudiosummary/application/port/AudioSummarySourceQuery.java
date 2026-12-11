@@ -14,7 +14,12 @@ public interface AudioSummarySourceQuery {
         throw new UnsupportedOperationException("Message content lookup is not configured");
     }
 
-    record SourceAccess(String tenantId, String messageRef, Set<String> sourceRecipientIds) {
+    record SourceAccess(String tenantId, String messageRef, Set<String> sourceRecipientIds,
+            String sendId, String sendName) {
+        public SourceAccess(String tenantId, String messageRef, Set<String> sourceRecipientIds) {
+            this(tenantId, messageRef, sourceRecipientIds, null, null);
+        }
+
         public SourceAccess {
             sourceRecipientIds = Set.copyOf(sourceRecipientIds);
         }

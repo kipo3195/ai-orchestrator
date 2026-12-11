@@ -17,7 +17,7 @@ public interface AudioSummaryExecutionRepository {
     void postponePending(Pending pending);
 
     record Pending(String tenantId, String generationId, SourceRef source, AudioSummaryVoiceType voiceType,
-            String specificationVersion, List<String> recipientIds) {
+            String specificationVersion, String requestId, List<String> recipientIds) {
         public Pending { recipientIds = List.copyOf(recipientIds); }
     }
 }

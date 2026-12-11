@@ -14,6 +14,7 @@ import java.util.UUID;
 
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -59,15 +60,16 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
 
     @Override
     public CreationResult create(LabelTriggeredAudioSummaryRequest request,
-            AudioSummaryVoiceType requiredVoiceType, List<RecipientAssessment> recipients) {
+            AudioSummaryVoiceType requiredVoiceType, List<RecipientAssessment> recipients,
+            String sendId, String sendName) {
         // A conflicting unique insert may be a concurrent request's committed creation.
         // Resolve again in a fresh transaction so a failed insert is never reused.
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < 3; attempt++) {
             try {
                 // 콜백이 정상적으로 종료되었을 때 Spring이 자동으로 커밋을 수행
-                return transactions.execute(status -> createInTransaction(request, requiredVoiceType, recipients));
-            } catch (DuplicateKeyException exception) {
-                if (attempt == 1) {
+                return transactions.execute(status -> createInTransaction(request, requiredVoiceType, recipients, sendId, sendName));
+            } catch (DuplicateKeyException | PessimisticLockingFailureException exception) {
+                if (attempt == 2) {
                     throw new AudioSummaryRequestException(PERSISTENCE_UNAVAILABLE, exception);
                 }
             } catch (DataAccessException exception) {
@@ -78,16 +80,18 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
     }
 
     private CreationResult createInTransaction(LabelTriggeredAudioSummaryRequest request,
-            AudioSummaryVoiceType requiredVoiceType, List<RecipientAssessment> recipients) {
+            AudioSummaryVoiceType requiredVoiceType, List<RecipientAssessment> recipients,
+            String sendId, String sendName) {
 
-        // 기존 식별자가 있으면 요청 내용이 동일한지 검증
+        AudioSummarySourceLock.lock(jdbc, request.tenantId(), request.sourceRef());
+
+        // Only the request ID identifies a retry; trigger/source IDs may be shared by independent requests.
         List<Identity> identities = jdbc.sql("""
                         SELECT canonical_request_id, request_payload
                         FROM message_audio_summary_identity
-                        WHERE tenant_id = :tenantId AND (request_id = :requestId OR trigger_id = :triggerId)
+                        WHERE tenant_id = :tenantId AND request_id = :requestId
                         """)
                 .param("tenantId", request.tenantId()).param("requestId", request.requestId())
-                .param("triggerId", request.triggerId())
                 .query((rs, row) -> new Identity(rs.getString("canonical_request_id"),
                         readRequest(rs.getString("request_payload")))).list();
         if (!identities.isEmpty()) {
@@ -97,39 +101,21 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
             return resolveGenerations(false, request.tenantId(), identities.get(0).canonicalRequestId());
         }
 
-        // 같은 쪽지가 다른 requestId/triggerId로 다시 들어왔는지 확인
-        // 기존 접수가 있으면 수신자·라벨·음성 유형이 같은지 검증하고 식별자를 추가로 연결
-        Optional<String> existingId = jdbc.sql("""
-                        SELECT request_id FROM message_audio_summary_request
-                        WHERE tenant_id = :tenantId AND source_type = :sourceType
-                          AND source_ref = :sourceRef AND trigger_type = :triggerType
-                        """)
-                .param("tenantId", request.tenantId()).param("sourceType", request.sourceRef().type())
-                .param("sourceRef", request.sourceRef().ref()).param("triggerType", request.triggerType())
-                .query(String.class).optional();
-        if (existingId.isPresent()) {
-            AudioSummaryLifecycle existing = load(request.tenantId(), existingId.get());
-            if (!existing.request().sameSourceSnapshot(request)) {
-                throw new AudioSummaryRequestException(CONTRACT_CONFLICT);
-            }
-            insertIdentity(request, existingId.get());
-            return resolveGenerations(false, request.tenantId(), existingId.get());
-        }
-
         // 신규 저장 
         jdbc.sql("""
                         INSERT INTO message_audio_summary_request (
                             tenant_id, request_id, trigger_id, source_type, source_ref, trigger_type,
-                            delivery_mode, request_payload, required_voice_type, status, created_at
+                            delivery_mode, request_payload, required_voice_type, status, created_at, send_id, send_name
                         ) VALUES (
                             :tenantId, :requestId, :triggerId, :sourceType, :sourceRef, :triggerType,
-                            'RECIPIENT_PUSH', :payload, :requiredVoiceType, 'DETECTED', CURRENT_TIMESTAMP
+                            'RECIPIENT_PUSH', :payload, :requiredVoiceType, 'DETECTED', CURRENT_TIMESTAMP, :sendId, :sendName
                         )
                         """)
                 .param("tenantId", request.tenantId()).param("requestId", request.requestId())
                 .param("triggerId", request.triggerId()).param("sourceType", request.sourceRef().type())
                 .param("sourceRef", request.sourceRef().ref()).param("triggerType", request.triggerType())
                 .param("payload", writeRequest(request)).param("requiredVoiceType", requiredVoiceType.name())
+                .param("sendId", sendId).param("sendName", sendName)
                 .update();
         for (RecipientAssessment recipient : recipients) {
             jdbc.sql("""
@@ -146,8 +132,8 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
     }
 
     private CreationResult resolveGenerations(boolean created, String tenantId, String requestId) {
-        // LABEL_MATCHED has one canonical request per source. Lock it even on retransmission:
-        // lookup, attempt allocation and request linkage must be serialized for that source.
+        // The source lock is held before this request lock and all generation locks.
+        // Independent requests can therefore share one generation without racing attempt allocation.
         jdbc.sql("""
                         SELECT request_id FROM message_audio_summary_request
                         WHERE tenant_id = :tenantId AND request_id = :requestId FOR UPDATE
@@ -182,6 +168,10 @@ public class JdbcAudioSummaryRepository implements AudioSummaryRepository {
             }
             linkGeneration(tenantId, requestId, generation);
             resolutions.add(new GenerationResolution(generation, resolution));
+        }
+        // Register notifications after resolving all required voice types.
+        for (var resolution : resolutions) {
+            AudioSummaryReadyNotificationEnqueuer.enqueue(jdbc, objectMapper, tenantId, resolution.generation().generationId());
         }
         if (resolutions.stream().anyMatch(value -> value.generation().status() == AudioSummaryGeneration.Status.QUEUED)) {
             // 이벤트 발행

@@ -49,6 +49,14 @@ public class AudioSummaryExecutionConfiguration {
     }
 
     @Bean
+    ThreadPoolTaskScheduler audioSummaryNotificationTaskScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(1);
+        scheduler.setThreadNamePrefix("audio-summary-notification-");
+        return scheduler;
+    }
+
+    @Bean
     @ConditionalOnMissingBean(AudioSummaryExecutionGateway.class)
     AudioSummaryExecutionGateway unavailableAudioSummaryExecutionGateway() {
         return new AudioSummaryExecutionGateway() {

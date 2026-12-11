@@ -70,6 +70,7 @@ class MessageAudioSummaryAcceptanceTests {
     @Autowired ObjectMapper mapper;
     private HttpServer owner;
     private MockMvc mvc;
+    private WebSocketServiceAudioSummarySourceQuery source;
     private final List<OwnerRequest> ownerRequests = new CopyOnWriteArrayList<>();
     private int ownerStatus = 200;
     private String ownerBody;
@@ -87,7 +88,7 @@ class MessageAudioSummaryAcceptanceTests {
         var properties = new AudioSummaryQueryProperties(
                 URI.create("http://127.0.0.1:" + owner.getAddress().getPort()), null, "ucware",
                 Duration.ofSeconds(1), Duration.ofMillis(200));
-        var source = new WebSocketServiceAudioSummarySourceQuery(properties, mapper,
+        source = new WebSocketServiceAudioSummarySourceQuery(properties, mapper,
                 new ServiceApiKeyProperties(new ServiceApiKeyProperties.ApiKey("X-Service-Key", "test-key"), null));
         var policies = new AiExecutionPolicyService(
                 () -> AiPolicySnapshot.initialized(Map.of("ucware", globalEnabled),
@@ -105,6 +106,40 @@ class MessageAudioSummaryAcceptanceTests {
         owner.stop(0);
         jdbc.update("DELETE FROM message_audio_summary_request");
         jdbc.update("DELETE FROM message_audio_summary_generation");
+    }
+
+    @Test
+    void ownerSenderIsStoredSeparatelyFromTheTriggerPayload() throws Exception {
+        perform().andExpect(status().isAccepted());
+        assertThat(jdbc.queryForMap("SELECT send_id, send_name FROM message_audio_summary_request"))
+                .containsEntry("SEND_ID", "sender-1").containsEntry("SEND_NAME", "발신자");
+        assertThat(jdbc.queryForObject("SELECT request_payload FROM message_audio_summary_request", String.class))
+                .doesNotContain("sender-1", "msg_send_id", "sendID");
+    }
+
+    @Test
+    void missingSenderDoesNotPreventAcceptance() throws Exception {
+        var response = sourceResponse();
+        ((ObjectNode) response.withArray("data").get(0)).remove(List.of("msg_send_id", "msg_send_name"));
+        ownerBody = response.toString();
+        perform().andExpect(status().isAccepted());
+        assertThat(jdbc.queryForMap("SELECT send_id, send_name FROM message_audio_summary_request"))
+                .containsEntry("SEND_ID", null).containsEntry("SEND_NAME", null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"msg_send_id", "msg_send_name"})
+    void invalidOrInconsistentSenderNeverWritesAcceptanceRows(String field) throws Exception {
+        var response = sourceResponse();
+        ((ObjectNode) response.withArray("data").get(0)).put(field, 123);
+        ownerBody = response.toString();
+        assertUnavailableAndEmpty();
+
+        response = sourceResponse();
+        var second = ((ObjectNode) response.withArray("data").get(0)).deepCopy().put(field, "different");
+        response.withArray("data").add(second);
+        ownerBody = response.toString();
+        assertUnavailableAndEmpty();
     }
 
     @Test
@@ -185,6 +220,23 @@ class MessageAudioSummaryAcceptanceTests {
     }
 
     @Test
+    void differentRequestIdsReturnTheirOwnIdsAndShareGenerationEvenWithTheSameTrigger() throws Exception {
+        var first = body(2).put("requestId", "1111");
+        mvc.perform(post(path()).contentType(MediaType.APPLICATION_JSON).content(first.toString()))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.requestId").value("1111"));
+        var second = first.deepCopy().put("requestId", "2222");
+        mvc.perform(post(path()).contentType(MediaType.APPLICATION_JSON).content(second.toString()))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.outcome").value("CREATED"))
+                .andExpect(jsonPath("$.requestId").value("2222"));
+        mvc.perform(post(path()).contentType(MediaType.APPLICATION_JSON).content(second.toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.outcome").value("EXISTING"))
+                .andExpect(jsonPath("$.requestId").value("2222"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_request", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_generation", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_request_audio", Integer.class)).isEqualTo(4);
+    }
+
+    @Test
     void tenDefaultVoiceRecipientsShareOneRequest() throws Exception {
         var body = body(10);
         body.withArray("recipients").forEach(recipient -> ((ObjectNode) recipient).put("voiceType", "D"));
@@ -205,6 +257,20 @@ class MessageAudioSummaryAcceptanceTests {
                 .andExpect(jsonPath("$.eligibleRecipientCount").value(3));
         assertThat(ownerRequests).extracting(OwnerRequest::sqlName).containsExactly("MSG_INFO");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_recipient", Integer.class)).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"\r", "\\\r", "\\r"})
+    void recipientGroupSeparatorsAllowAcceptanceAndContentPreparation(String separator) throws Exception {
+        sourceRecipientIds = "user-0|user-1" + separator + separator;
+        var response = sourceResponse();
+        ((ObjectNode) response.withArray("data").get(0)).put("msg_srh_contents", "summary body");
+        ownerBody = response.toString();
+
+        mvc.perform(post(path()).contentType(MediaType.APPLICATION_JSON).content(body(2).toString()))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.eligibleRecipientCount").value(2));
+        assertThat(source.findContent("ucware", "message-1", List.of("user-0", "user-1")).body())
+                .isEqualTo("summary body");
     }
 
     @ParameterizedTest
@@ -344,6 +410,7 @@ class MessageAudioSummaryAcceptanceTests {
         var response = mapper.createObjectNode().put("result_code", "100");
         response.putArray("data").addObject().put("msg_key", "message-1")
                 .put("msg_recv_ids", sourceRecipientIds).put("retrieved_flag", "N")
+                .put("msg_send_id", "sender-1").put("msg_send_name", "발신자")
                 .put("msg_content", "private body");
         return response;
     }

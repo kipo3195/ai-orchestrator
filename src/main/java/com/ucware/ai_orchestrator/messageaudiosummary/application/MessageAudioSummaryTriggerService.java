@@ -71,7 +71,8 @@ public class MessageAudioSummaryTriggerService implements HandleLabelTriggeredAu
         if (!request.expiresAt().isAfter(repository.currentTime())) {
             return AudioSummaryOperationResult.rejected("TRIGGER_EXPIRED");
         }
-        var creation = repository.create(request, AudioSummaryVoiceType.aggregate(requiredTypes), assessments);
+        var creation = repository.create(request, AudioSummaryVoiceType.aggregate(requiredTypes), assessments,
+                source.sendId(), source.sendName());
         
         return creation.created() ? AudioSummaryOperationResult.created(creation.lifecycle())
                 : AudioSummaryOperationResult.existing(creation.lifecycle());

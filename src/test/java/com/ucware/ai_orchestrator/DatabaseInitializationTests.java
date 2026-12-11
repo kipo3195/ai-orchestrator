@@ -24,7 +24,7 @@ class DatabaseInitializationTests {
                 .withInitializer(new ConfigDataApplicationContextInitializer())
                 .withPropertyValues(
                         "spring.profiles.active=" + profile,
-                        "spring.config.import=classpath:config/result-router.properties",
+                        "spring.config.import=classpath:config/client-ingress.properties",
                         "spring.datasource.url=jdbc:h2:mem:no-init-" + profile,
                         "spring.datasource.username=sa",
                         "spring.datasource.password=",

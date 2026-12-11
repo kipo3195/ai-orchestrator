@@ -57,6 +57,8 @@ public class JdbcAudioSummaryExecutionRepository implements AudioSummaryExecutio
                     JOIN message_audio_summary_request_audio a
                       ON a.tenant_id = g.tenant_id AND a.generation_id = g.generation_id
                     WHERE g.status = 'QUEUED' AND g.specification_version = 'v2'
+                      AND a.request_id = (SELECT MIN(shared.request_id) FROM message_audio_summary_request_audio shared
+                          WHERE shared.tenant_id = g.tenant_id AND shared.generation_id = g.generation_id)
                     """ + (source == null ? "" : " AND g.tenant_id = :tenantId AND g.source_type = :sourceType AND g.source_ref = :sourceRef")
                     + " ORDER BY g.updated_at, g.generation_id" + (limit == null ? "" : " LIMIT :limit"));
             if (source != null) {
@@ -65,7 +67,7 @@ public class JdbcAudioSummaryExecutionRepository implements AudioSummaryExecutio
             if (limit != null) { query = query.param("limit", limit); }
             return query.query((rs, row) -> new Pending(rs.getString("tenant_id"), rs.getString("generation_id"),
                     new SourceRef(rs.getString("source_type"), rs.getString("source_ref")),
-                    AudioSummaryVoiceType.valueOf(rs.getString("voice_type")), rs.getString("specification_version"),
+                    AudioSummaryVoiceType.valueOf(rs.getString("voice_type")), rs.getString("specification_version"), rs.getString("request_id"),
                     recipientIds(rs.getString("tenant_id"), rs.getString("request_id")))).list();
         });
     }
@@ -79,13 +81,8 @@ public class JdbcAudioSummaryExecutionRepository implements AudioSummaryExecutio
 
     @Override public Optional<Command> prepare(Pending pending, Message message) {
         return persist(() -> transactions.execute(transaction -> {
-            // Acceptance and all workers lock the canonical source first. D/S are claimed together.
-            String requestId = jdbc.sql("""
-                    SELECT request_id FROM message_audio_summary_request
-                    WHERE tenant_id = :tenantId AND source_type = :sourceType AND source_ref = :sourceRef
-                      AND trigger_type = 'LABEL_MATCHED' FOR UPDATE
-                    """).param("tenantId", pending.tenantId()).param("sourceType", pending.source().type())
-                    .param("sourceRef", pending.source().ref()).query(String.class).single();
+            // The same source lock serializes acceptance and D/S execution preparation.
+            AudioSummarySourceLock.lock(jdbc, pending.tenantId(), pending.source());
             var queued = jdbc.sql("""
                     SELECT generation_id, voice_type FROM message_audio_summary_generation
                     WHERE tenant_id = :tenantId AND source_type = :sourceType AND source_ref = :sourceRef
@@ -97,7 +94,7 @@ public class JdbcAudioSummaryExecutionRepository implements AudioSummaryExecutio
             if (message == null) { throw new IllegalArgumentException("Message context required"); }
             var type = AudioSummaryVoiceType.aggregate(queued.stream().map(Generation::type).toList());
             var command = new Command(UUID.randomUUID().toString(), pending.tenantId(), Command.TASK_TYPE,
-                    Command.CONTRACT_VERSION, new Input(requestId, "MESSAGE", message, new Voice(type), new AudioOptions("ko", "wav")));
+                    Command.CONTRACT_VERSION, new Input(pending.requestId(), "MESSAGE", message, new Voice(type), new AudioOptions("ko", "wav")));
             jdbc.sql("""
                     INSERT INTO message_audio_summary_execution
                         (tenant_id, execution_id, generation_id, contract_version, request_payload, status, next_poll_at)
@@ -179,7 +176,12 @@ public class JdbcAudioSummaryExecutionRepository implements AudioSummaryExecutio
                 changed = true;
             }
             // A late SCRIPT_READY can make already stored chunks playable. Refresh both D and S.
-            for (var mapping : mappings) { refreshAvailability(tenantId, response.executionId(), mapping.generationId()); }
+            for (var mapping : mappings) {
+                refreshAvailability(tenantId, response.executionId(), mapping.generationId());
+            }
+            for (var mapping : mappings) {
+                AudioSummaryReadyNotificationEnqueuer.enqueue(jdbc, mapper, tenantId, mapping.generationId());
+            }
             return changed;
         }));
     }

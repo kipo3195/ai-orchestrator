@@ -41,10 +41,10 @@ class MessageAudioSummaryTriggerServiceTests {
     void setUp() {
         when(repository.currentTime()).thenReturn(NOW);
         when(query.findMessage(anyString(), anyString(), anyList()))
-                .thenReturn(Optional.of(new SourceAccess("ucware", "message-1", Set.of("d", "s"))));
+                .thenReturn(Optional.of(new SourceAccess("ucware", "message-1", Set.of("d", "s"), "sender-1", "발신자")));
         when(policies.evaluateFeatureForUser(anyString(), any(), anyString()))
                 .thenReturn(AiExecutionPolicyDecision.allow());
-        when(repository.create(any(), any(), anyList())).thenAnswer(invocation ->
+        when(repository.create(any(), any(), anyList(), nullable(String.class), nullable(String.class))).thenAnswer(invocation ->
                 new AudioSummaryRepository.CreationResult(true, new AudioSummaryLifecycle(
                         invocation.getArgument(0), AudioSummaryLifecycle.Status.DETECTED,
                         invocation.getArgument(1), invocation.getArgument(2), NOW), List.of()));
@@ -79,7 +79,7 @@ class MessageAudioSummaryTriggerServiceTests {
         order.verify(query).findMessage("ucware", "message-1", List.of("d", "s"));
         order.verify(policies).evaluateFeatureForUser("ucware", AiFeature.MESSAGE_AUDIO_SUMMARY, "d");
         order.verify(policies).evaluateFeatureForUser("ucware", AiFeature.MESSAGE_AUDIO_SUMMARY, "s");
-        order.verify(repository).create(eq(request()), eq(A), anyList());
+        order.verify(repository).create(eq(request()), eq(A), anyList(), eq("sender-1"), eq("발신자"));
     }
 
     @Test
@@ -108,7 +108,7 @@ class MessageAudioSummaryTriggerServiceTests {
         when(query.findMessage(anyString(), anyString(), anyList()))
                 .thenReturn(Optional.of(new SourceAccess("ucware", "message-1", Set.of())));
         assertThat(service.handle(request()).reason()).isEqualTo("NO_ELIGIBLE_RECIPIENTS");
-        verify(repository, never()).create(any(), any(), anyList());
+        verify(repository, never()).create(any(), any(), anyList(), nullable(String.class), nullable(String.class));
     }
 
     @Test
@@ -133,7 +133,7 @@ class MessageAudioSummaryTriggerServiceTests {
             when(repository.currentTime()).thenReturn(NOW.plusSeconds(300));
         }
         assertThat(service.handle(request()).reason()).isEqualTo("TRIGGER_EXPIRED");
-        verify(repository, never()).create(any(), any(), anyList());
+        verify(repository, never()).create(any(), any(), anyList(), nullable(String.class), nullable(String.class));
         if (!expiresDuringLookup) {
             verifyNoInteractions(query, policies);
         }
@@ -143,7 +143,7 @@ class MessageAudioSummaryTriggerServiceTests {
         assertThatThrownBy(() -> service.handle(request()))
                 .isInstanceOfSatisfying(AudioSummaryRequestException.class,
                         exception -> assertThat(exception.reason()).isEqualTo(reason));
-        verify(repository, never()).create(any(), any(), anyList());
+        verify(repository, never()).create(any(), any(), anyList(), nullable(String.class), nullable(String.class));
     }
 
     private LabelTriggeredAudioSummaryRequest request() {

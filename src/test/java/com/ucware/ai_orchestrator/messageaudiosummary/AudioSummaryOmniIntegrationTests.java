@@ -380,6 +380,34 @@ class AudioSummaryOmniIntegrationTests {
     }
 
     @Test
+    void workersShareOneExecutionAcrossIndependentRequestsAndPendingRowsAreNotDuplicated() throws Exception {
+        accept(AudioSummaryVoiceType.A);
+        var original = request(AudioSummaryVoiceType.A);
+        var second = new LabelTriggeredAudioSummaryRequest("2222", "trigger-2222", TENANT, "LABEL_MATCHED", SOURCE,
+                original.recipients(), original.occurredAt(), original.expiresAt(), AudioSummaryVoiceType.A);
+        audio.create(second, AudioSummaryVoiceType.A, assessments());
+        var pending = executions.pending(10);
+        assertThat(pending).hasSize(2);
+        assertThat(pending).extracting(p -> p.generationId()).doesNotHaveDuplicates();
+        var message = source.findContent(TENANT, SOURCE.ref(), List.of("user-d", "user-s"));
+        var pool = Executors.newFixedThreadPool(2);
+        var latch = new CountDownLatch(1);
+        try {
+            var first = pool.submit(() -> { latch.await(); return executions.prepare(pending.get(0), message); });
+            var other = pool.submit(() -> { latch.await(); return executions.prepare(pending.get(1), message); });
+            latch.countDown();
+            var results = List.of(first.get(5, TimeUnit.SECONDS), other.get(5, TimeUnit.SECONDS));
+            assertThat(results.stream().filter(java.util.Optional::isPresent)).hasSize(1);
+            assertThat(count("message_audio_summary_execution")).isEqualTo(1);
+            assertThat(count("message_audio_summary_generation")).isEqualTo(2);
+            assertThat(count("message_audio_summary_request_audio")).isEqualTo(4);
+        } finally {
+            latch.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void expiredChunkCannotMakeGenerationAvailable() throws Exception {
         Command c = start(AudioSummaryVoiceType.D);
         var audio = voice(AudioSummaryVoiceType.D, Status.RUNNING, 0);

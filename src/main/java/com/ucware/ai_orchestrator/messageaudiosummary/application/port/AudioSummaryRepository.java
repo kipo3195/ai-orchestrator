@@ -12,8 +12,14 @@ import com.ucware.ai_orchestrator.messageaudiosummary.domain.LabelTriggeredAudio
 public interface AudioSummaryRepository {
     Instant currentTime();
 
+    default CreationResult create(LabelTriggeredAudioSummaryRequest request,
+            AudioSummaryVoiceType requiredVoiceType, List<RecipientAssessment> recipients) {
+        return create(request, requiredVoiceType, recipients, null, null);
+    }
+
     CreationResult create(LabelTriggeredAudioSummaryRequest request,
-            AudioSummaryVoiceType requiredVoiceType, List<RecipientAssessment> recipients);
+            AudioSummaryVoiceType requiredVoiceType, List<RecipientAssessment> recipients,
+            String sendId, String sendName);
 
     record CreationResult(boolean created, AudioSummaryLifecycle lifecycle, List<GenerationResolution> generations) {
         public CreationResult {

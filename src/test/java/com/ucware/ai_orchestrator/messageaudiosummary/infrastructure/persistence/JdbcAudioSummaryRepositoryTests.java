@@ -54,6 +54,7 @@ class JdbcAudioSummaryRepositoryTests {
     void cleanUp() {
         jdbc.update("DELETE FROM message_audio_summary_request");
         jdbc.update("DELETE FROM message_audio_summary_generation");
+        jdbc.update("DELETE FROM message_audio_summary_source_lock");
     }
 
     @Test
@@ -73,23 +74,24 @@ class JdbcAudioSummaryRepositoryTests {
     }
 
     @Test
-    void newIdentifiersReuseSourceAndRemainBoundToOriginalInput() {
+    void differentRequestIdsKeepTheirOwnLifecycleAndShareTheGeneration() {
         repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
         var alias = request("ucware", "r-2", "t-2", "m-1");
         var result = repository.create(alias, D, ASSESSMENTS);
-        assertThat(result.created()).isFalse();
-        assertThat(result.lifecycle().request().requestId()).isEqualTo("r-1");
+        assertThat(result.created()).isTrue();
+        assertThat(result.lifecycle().request().requestId()).isEqualTo("r-2");
+        assertThat(result.generations().get(0).resolution()).isEqualTo(WAITING);
         assertThat(repository.create(alias, D, ASSESSMENTS).created()).isFalse();
         assertConflict(request("ucware", "r-2", "t-2", "m-2"));
-        assertCounts(1, 1, 2);
+        assertCounts(2, 2, 2);
+        assertGenerationCounts(1, 2);
     }
 
     @Test
-    void sameRequestOrTriggerWithDifferentInputIsConflict() {
+    void sameRequestWithDifferentInputIsConflict() {
         repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
         assertConflict(request("ucware", "r-1", "t-1", "m-2"));
         assertConflict(request("ucware", "r-1", "t-2", "m-1"));
-        assertConflict(request("ucware", "r-2", "t-1", "m-1"));
         var changedTime = new LabelTriggeredAudioSummaryRequest("r-1", "t-1", "ucware", "LABEL_MATCHED",
                 new SourceRef("MESSAGE", "m-1"), request("ucware", "r-1", "t-1", "m-1").recipients(),
                 NOW.plusSeconds(1), NOW.plusSeconds(300), D);
@@ -98,14 +100,31 @@ class JdbcAudioSummaryRepositoryTests {
     }
 
     @Test
-    void differentLabelSnapshotForSameSourceIsConflict() {
+    void independentRequestCanHaveDifferentLabelsForTheSameSource() {
         repository.create(request("ucware", "r-1", "t-1", "m-1"), D, ASSESSMENTS);
         var changedLabels = new LabelTriggeredAudioSummaryRequest("r-2", "t-2", "ucware", "LABEL_MATCHED",
                 new SourceRef("MESSAGE", "m-1"),
                 List.of(new Recipient("user-1", D, List.of("other"), List.of("other"))),
                 NOW, NOW.plusSeconds(300), D);
-        assertConflict(changedLabels);
-        assertCounts(1, 1, 1);
+        var result = repository.create(changedLabels, D, ASSESSMENTS);
+        assertThat(result.created()).isTrue();
+        assertThat(result.generations().get(0).resolution()).isEqualTo(WAITING);
+        assertCounts(2, 2, 2);
+        assertGenerationCounts(1, 2);
+    }
+
+    @Test
+    void differentRequestIdsMayShareATriggerAndReuseCompletedAudio() {
+        seedGeneration("ucware", "cached-d", D, "v2", "COMPLETED", "STORED", "file-d", 3600);
+        var first = repository.create(request("ucware", "1111", "same-trigger", "m-1"), D, ASSESSMENTS);
+        var second = repository.create(request("ucware", "2222", "same-trigger", "m-1"), D, ASSESSMENTS);
+        assertThat(first.created()).isTrue();
+        assertThat(second.created()).isTrue();
+        assertThat(second.lifecycle().request().requestId()).isEqualTo("2222");
+        assertThat(second.generations().get(0).resolution()).isEqualTo(REUSED);
+        assertThat(second.generations().get(0).generation().generationId()).isEqualTo("cached-d");
+        assertCounts(2, 2, 2);
+        assertGenerationCounts(1, 2);
     }
 
     @Test
@@ -135,7 +154,7 @@ class JdbcAudioSummaryRepositoryTests {
     }
 
     @Test
-    void concurrentSourceDuplicatesCreateOneLifecycleAndBindAllIdentities() throws Exception {
+    void concurrentIndependentRequestsCreateSeparateLifecyclesAndOneGeneration() throws Exception {
         int count = 6;
         var executor = Executors.newFixedThreadPool(count);
         var ready = new CountDownLatch(count);
@@ -154,12 +173,12 @@ class JdbcAudioSummaryRepositoryTests {
             start.countDown();
             List<CreationResult> results = new ArrayList<>();
             for (var task : tasks) { results.add(task.get(15, TimeUnit.SECONDS)); }
-            assertThat(results.stream().filter(CreationResult::created).count()).isEqualTo(1);
-            assertThat(results.stream().map(r -> r.lifecycle().request().requestId()).distinct()).hasSize(1);
-            assertCounts(1, 1, count);
+            assertThat(results.stream().filter(CreationResult::created).count()).isEqualTo(count);
+            assertThat(results.stream().map(r -> r.lifecycle().request().requestId()).distinct()).hasSize(count);
+            assertCounts(count, count, count);
             assertThat(results.stream().flatMap(r -> r.generations().stream())
                     .filter(g -> g.resolution() == CREATED).count()).isEqualTo(1);
-            assertGenerationCounts(1, 1);
+            assertGenerationCounts(1, count);
         } finally {
             start.countDown();
             executor.shutdownNow();

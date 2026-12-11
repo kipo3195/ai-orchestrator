@@ -7,6 +7,7 @@ import java.util.Optional;
 import org.springframework.stereotype.Component;
 
 import com.ucware.ai_orchestrator.result.application.port.RealtimeInstanceEndpointResolver;
+import com.ucware.ai_orchestrator.global.infrastructure.http.ClientIngressProperties;
 
 @Component 
 public class ConfiguredRealtimeInstanceEndpointResolver  implements RealtimeInstanceEndpointResolver {
@@ -14,8 +15,8 @@ public class ConfiguredRealtimeInstanceEndpointResolver  implements RealtimeInst
       private final Map<String, URI> endpoints;
 
     public ConfiguredRealtimeInstanceEndpointResolver(
-            ResultRouterProperties properties) {
-        this.endpoints = properties.delivery().ownerBaseUrls();
+            ClientIngressProperties properties) {
+        this.endpoints = properties.ownerBaseUrls();
     }
 
       @Override

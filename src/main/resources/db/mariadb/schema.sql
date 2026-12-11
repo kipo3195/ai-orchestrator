@@ -191,11 +191,12 @@ CREATE TABLE IF NOT EXISTS message_audio_summary_request (
     trigger_type VARCHAR(40) NOT NULL,
     delivery_mode VARCHAR(40) NOT NULL,
     request_payload TEXT NOT NULL,
+    send_id VARCHAR(100),
+    send_name VARCHAR(255),
     required_voice_type VARCHAR(1) NOT NULL,
     status VARCHAR(40) NOT NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (tenant_id, request_id),
-    CONSTRAINT uq_audio_summary_source UNIQUE (tenant_id, source_type, source_ref, trigger_type)
+    PRIMARY KEY (tenant_id, request_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS message_audio_summary_recipient (
@@ -209,7 +210,7 @@ CREATE TABLE IF NOT EXISTS message_audio_summary_recipient (
         REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
--- Keep all request/trigger identities bound even when source deduplication reuses a request.
+-- Bind each request ID to its immutable input. Trigger IDs may be shared.
 CREATE TABLE IF NOT EXISTS message_audio_summary_identity (
     tenant_id VARCHAR(100) NOT NULL,
     request_id VARCHAR(100) NOT NULL,
@@ -217,11 +218,18 @@ CREATE TABLE IF NOT EXISTS message_audio_summary_identity (
     canonical_request_id VARCHAR(100) NOT NULL,
     request_payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, request_id),
-    CONSTRAINT uq_audio_summary_identity_trigger UNIQUE (tenant_id, trigger_id),
     CONSTRAINT fk_audio_summary_identity_request FOREIGN KEY (tenant_id, canonical_request_id)
         REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+
+-- Serialize generation reuse/creation and execution preparation across independent requests.
+CREATE TABLE IF NOT EXISTS message_audio_summary_source_lock (
+    tenant_id VARCHAR(100) NOT NULL,
+    source_type VARCHAR(40) NOT NULL,
+    source_ref VARCHAR(200) NOT NULL,
+    PRIMARY KEY (tenant_id, source_type, source_ref)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- Durable generation work, independent of trigger/request identities. No external calls in acceptance.
 CREATE TABLE IF NOT EXISTS message_audio_summary_generation (
@@ -355,3 +363,45 @@ CREATE TABLE IF NOT EXISTS message_audio_summary_test_message (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
     PRIMARY KEY (tenant_id, message_ref)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Apply after add-audio-summary-chunks.sql. Stores Ingress acceptance only, not FCM status.
+CREATE TABLE IF NOT EXISTS message_audio_summary_ready_notification (
+    tenant_id VARCHAR(100) NOT NULL,
+    delivery_id VARCHAR(36) NOT NULL,
+    request_id VARCHAR(100) NOT NULL,
+    user_id VARCHAR(100) NOT NULL,
+    generation_id VARCHAR(36) NOT NULL,
+    message_ref VARCHAR(200) NOT NULL,
+    audio_ref VARCHAR(200) NOT NULL,
+    expires_at DATETIME(6) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'ACCEPTED', 'EXPIRED')),
+    next_attempt_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    claim_token VARCHAR(36),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    accepted_at DATETIME(6),
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, delivery_id),
+    CONSTRAINT uq_audio_summary_ready_recipient UNIQUE (tenant_id, request_id, user_id, generation_id),
+    CONSTRAINT fk_audio_summary_ready_request FOREIGN KEY (tenant_id, request_id)
+        REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE,
+    CONSTRAINT fk_audio_summary_ready_generation FOREIGN KEY (tenant_id, generation_id)
+        REFERENCES message_audio_summary_generation (tenant_id, generation_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS ix_audio_summary_ready_pending ON message_audio_summary_ready_notification (status, next_attempt_at);
+
+-- Lifecycle event metadata is separate from per-recipient Ingress delivery attempts.
+CREATE TABLE IF NOT EXISTS message_audio_summary_ready_event (
+    tenant_id VARCHAR(100) NOT NULL,
+    request_id VARCHAR(100) NOT NULL,
+    generation_id VARCHAR(36) NOT NULL,
+    event_id VARCHAR(36) NOT NULL,
+    revision BIGINT NOT NULL CHECK (revision = 1),
+    state VARCHAR(20) NOT NULL CHECK (state = 'READY'),
+    occurred_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (tenant_id, request_id, generation_id),
+    CONSTRAINT uq_audio_summary_ready_event_id UNIQUE (event_id),
+    CONSTRAINT fk_audio_summary_ready_event_request FOREIGN KEY (tenant_id, request_id)
+        REFERENCES message_audio_summary_request (tenant_id, request_id) ON DELETE CASCADE,
+    CONSTRAINT fk_audio_summary_ready_event_generation FOREIGN KEY (tenant_id, generation_id)
+        REFERENCES message_audio_summary_generation (tenant_id, generation_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

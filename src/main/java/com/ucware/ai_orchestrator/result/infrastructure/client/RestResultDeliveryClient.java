@@ -18,31 +18,30 @@ import com.ucware.ai_orchestrator.result.application.port.RealtimeInstanceEndpoi
 import com.ucware.ai_orchestrator.result.application.port.ResultDeliveryPort;
 import com.ucware.ai_orchestrator.result.domain.DeliveryEvent;
 import com.ucware.ai_orchestrator.result.domain.DeliveryTarget;
-import com.ucware.ai_orchestrator.result.infrastructure.config.ResultRouterProperties;
-import com.ucware.ai_orchestrator.global.infrastructure.http.ServiceApiKeyProperties;
+import com.ucware.ai_orchestrator.global.infrastructure.http.ClientIngressProperties;
+import com.ucware.ai_orchestrator.global.infrastructure.http.ServiceApiKeyProperties.ApiKey;
 
 @Component
 public class RestResultDeliveryClient implements ResultDeliveryPort {
 
     private static final Logger logger = LoggerFactory.getLogger(RestResultDeliveryClient.class);
 
-    private final ResultRouterProperties properties;
+    private final ClientIngressProperties properties;
     private final ObjectMapper objectMapper;
     private final RealtimeInstanceEndpointResolver endpointResolver;
     private final HttpClient httpClient;
-    private final ServiceApiKeyProperties.ApiKey apiKey;
+    private final ApiKey apiKey;
 
     public RestResultDeliveryClient(
-            ResultRouterProperties properties,
+            ClientIngressProperties properties,
             RealtimeInstanceEndpointResolver endpointResolver,
-            ObjectMapper objectMapper,
-            ServiceApiKeyProperties apiKeys) {
+            ObjectMapper objectMapper) {
         this.properties = properties;
         this.endpointResolver = endpointResolver;
         this.objectMapper = objectMapper;
-        this.apiKey = apiKeys.ws();
+        this.apiKey = properties.apiKey();
         this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(properties.delivery().connectTimeout())
+                .connectTimeout(properties.connectTimeout())
                 .build();
     }
 
@@ -50,7 +49,7 @@ public class RestResultDeliveryClient implements ResultDeliveryPort {
     public void deliver(DeliveryTarget target, DeliveryEvent event) {
         URI deliveryUri = deliveryUri(target.ownerInstanceId());
         HttpRequest request = apiKey.applyTo(HttpRequest.newBuilder(deliveryUri)
-                .timeout(properties.delivery().requestTimeout())
+                .timeout(properties.requestTimeout())
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json"))
                 .POST(HttpRequest.BodyPublishers.ofString(writeBody(event)))
@@ -107,9 +106,9 @@ public class RestResultDeliveryClient implements ResultDeliveryPort {
                         "No delivery endpoint configured for realtime instance: "
                                 + ownerInstanceId));
 
-        String path = properties.delivery().path().startsWith("/")
-                ? properties.delivery().path()
-                : "/" + properties.delivery().path();
+        String path = properties.deliveryPath().startsWith("/")
+                ? properties.deliveryPath()
+                : "/" + properties.deliveryPath();
 
         String baseUrl = endpoint.toString().replaceAll("/+$", "");
 
