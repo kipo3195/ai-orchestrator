@@ -138,7 +138,7 @@ class TestMessageAudioSummaryTests {
         var gateway = new OmniAiAudioSummaryClient(new AudioSummaryAiProperties(
                 URI.create("http://127.0.0.1:" + omni.getAddress().getPort()), null, null, null, null, 10),
                 mapper, new ServiceApiKeyProperties(null, null));
-        var executionService = new AudioSummaryExecutionService(executions, recoveredSource, gateway);
+        var executionService = new AudioSummaryExecutionService(executions, recoveredSource, gateway, 10);
         executionService.dispatchPending(10);
         assertThat(starts).hasSize(1);
         var message = starts.get(0).path("input").path("message");

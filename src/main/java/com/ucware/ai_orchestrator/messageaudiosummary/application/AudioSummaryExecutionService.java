@@ -4,6 +4,7 @@ import java.util.List;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummaryExecutionGateway;
@@ -18,12 +19,16 @@ public class AudioSummaryExecutionService {
     private final AudioSummaryExecutionRepository repository;
     private final AudioSummarySourceQuery source;
     private final AudioSummaryExecutionGateway gateway;
+    private final int maxPollAttempts;
 
     public AudioSummaryExecutionService(AudioSummaryExecutionRepository repository,
-            AudioSummarySourceQuery source, AudioSummaryExecutionGateway gateway) {
+            AudioSummarySourceQuery source, AudioSummaryExecutionGateway gateway,
+            @Value("${omni-ai.message-audio-summary.max-poll-attempts:10}") int maxPollAttempts) {
+        if (maxPollAttempts < 1) { throw new IllegalArgumentException("max-poll-attempts must be positive"); }
         this.repository = repository;
         this.source = source;
         this.gateway = gateway;
+        this.maxPollAttempts = maxPollAttempts;
     }
 
     public void dispatchPending(int limit) {
@@ -61,13 +66,17 @@ public class AudioSummaryExecutionService {
     public void reconcile(int limit) {
         for (var command : repository.running(limit)) {
             try {
-                repository.postpone(command.tenantId(), command.executionId());
-                var result = gateway.status(command.tenantId(), command.executionId());
-                if (result.status() == AudioSummaryExecutionResult.Status.NOT_FOUND) {
-                    // Same execution ID and persisted input: the Omni contract requires idempotent start.
-                    dispatch(command);
-                } else {
-                    repository.apply(command.tenantId(), result);
+                if (!repository.beginPoll(command.tenantId(), command.executionId(), maxPollAttempts)) { continue; }
+                try {
+                    var result = gateway.status(command.tenantId(), command.executionId());
+                    if (result.status() == AudioSummaryExecutionResult.Status.NOT_FOUND) {
+                        // Same execution ID and persisted input: the Omni contract requires idempotent start.
+                        dispatch(command);
+                    } else {
+                        repository.apply(command.tenantId(), result);
+                    }
+                } finally {
+                    repository.failExhausted(command.tenantId(), command.executionId(), maxPollAttempts);
                 }
             } catch (RuntimeException exception) {
                 logger.warn("Audio summary reconciliation remains pending. executionId={}, errorType={}",

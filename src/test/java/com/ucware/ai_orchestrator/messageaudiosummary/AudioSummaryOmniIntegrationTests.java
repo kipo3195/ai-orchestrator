@@ -99,6 +99,8 @@ class AudioSummaryOmniIntegrationTests {
     private volatile boolean missingBody;
     private volatile long startDelayMillis;
     private volatile AudioSummaryExecutionResult statusResult;
+    private volatile int statusCode;
+    private final AtomicInteger statusCalls = new AtomicInteger();
 
     @BeforeEach
     void setUp() throws Exception {
@@ -137,6 +139,12 @@ class AudioSummaryOmniIntegrationTests {
             exchange.close();
         });
         server.createContext("/ai/v1/message-audio-summary/executions/", exchange -> {
+            statusCalls.incrementAndGet();
+            if (statusCode != 0) {
+                exchange.sendResponseHeaders(statusCode, -1);
+                exchange.close();
+                return;
+            }
             byte[] bytes = statusResult == null ? new byte[0] : mapper.writeValueAsBytes(statusResult);
             exchange.sendResponseHeaders(statusResult == null ? 404 : 200, statusResult == null ? -1 : bytes.length);
             if (bytes.length > 0) { exchange.getResponseBody().write(bytes); }
@@ -149,7 +157,7 @@ class AudioSummaryOmniIntegrationTests {
                 Duration.ofSeconds(1), Duration.ofSeconds(1), 10), mapper, keys);
         source = new WebSocketServiceAudioSummarySourceQuery(new AudioSummaryQueryProperties(base, null, TENANT,
                 Duration.ofSeconds(1), Duration.ofSeconds(1)), mapper, keys);
-        service = new AudioSummaryExecutionService(executions, source, client);
+        service = new AudioSummaryExecutionService(executions, source, client, 10);
         mvc = MockMvcBuilders.standaloneSetup(new AudioSummaryExecutionResultController(service))
                 .setControllerAdvice(new MessageAudioSummaryExceptionHandler()).addPlaceholderValue("api.version", "v1").build();
     }
@@ -336,12 +344,131 @@ class AudioSummaryOmniIntegrationTests {
     }
 
     @Test
+    void runningPollsStopAtTenAndLateCompletionCannotReopenFailure() throws Exception {
+        Command c = start(AudioSummaryVoiceType.A);
+        statusResult = result(c, Status.RUNNING, SCRIPT, List.of());
+        service.reconcile(10);
+        assertThat(statusCalls.get()).isZero();
+        for (int attempt = 1; attempt <= 10; attempt++) {
+            makePollDue(); service.reconcile(10);
+            assertThat(jdbc.queryForObject("SELECT poll_attempts FROM message_audio_summary_execution", Integer.class))
+                    .isEqualTo(attempt);
+            if (attempt < 10) {
+                assertThat(executionStatus()).isEqualTo("RUNNING");
+                service.reconcile(10);
+                assertThat(statusCalls.get()).isEqualTo(attempt);
+            }
+        }
+        assertThat(executionStatus()).isEqualTo("FAILED");
+        assertThat(jdbc.queryForList("SELECT failure_reason FROM message_audio_summary_execution_audio", String.class))
+                .containsExactly("AI_POLL_ATTEMPTS_EXHAUSTED", "AI_POLL_ATTEMPTS_EXHAUSTED");
+        assertThat(jdbc.queryForList("SELECT status FROM message_audio_summary_generation", String.class))
+                .containsExactly("FAILED", "FAILED");
+        makePollDue(); service.reconcile(10);
+        assertThat(statusCalls.get()).isEqualTo(10);
+        complete(c, AudioSummaryVoiceType.D, AudioSummaryVoiceType.S)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.applied").value(false));
+        assertThat(executionStatus()).isEqualTo("FAILED");
+    }
+
+    @Test
+    void successOnLastAllowedPollWinsOverExhaustion() {
+        Command c = start(AudioSummaryVoiceType.D);
+        jdbc.update("UPDATE message_audio_summary_execution SET poll_attempts = 9");
+        statusResult = result(c, Status.SUCCEEDED, SCRIPT,
+                List.of(voice(AudioSummaryVoiceType.D, Status.SUCCEEDED, 0, 1)));
+        makePollDue(); service.reconcile(10);
+        assertThat(executionStatus()).isEqualTo("SUCCEEDED");
+        assertThat(availability("D")).isEqualTo("AVAILABLE");
+    }
+
+    @Test
+    void failedStatusQueriesConsumeAttemptsAcrossServiceRestarts() {
+        start(AudioSummaryVoiceType.D);
+        statusCode = 503;
+        for (int attempt = 0; attempt < 10; attempt++) {
+            makePollDue();
+            new AudioSummaryExecutionService(executions, source, client, 10).reconcile(10);
+        }
+        assertThat(statusCalls.get()).isEqualTo(10);
+        assertThat(executionStatus()).isEqualTo("FAILED");
+        assertThat(generationStatus()).isEqualTo("FAILED");
+    }
+
+    @Test
+    void notFoundResendsAreAlsoBounded() {
+        start(AudioSummaryVoiceType.D);
+        for (int attempt = 0; attempt < 10; attempt++) { makePollDue(); service.reconcile(10); }
+        assertThat(starts).hasSize(11); // Initial start plus ten same-ID resends.
+        assertThat(starts).allSatisfy(value -> assertThat(value).isEqualTo(starts.get(0)));
+        assertThat(executionStatus()).isEqualTo("FAILED");
+        makePollDue(); service.reconcile(10);
+        assertThat(starts).hasSize(11);
+    }
+
+    @Test
+    void exhaustionPreservesCompletedVoiceAndFailsOnlyUnfinishedVoice() throws Exception {
+        Command c = start(AudioSummaryVoiceType.A);
+        callback(result(c, Status.RUNNING, SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.SUCCEEDED, 0, 1))),
+                "PART_READY").andExpect(status().isOk());
+        jdbc.update("UPDATE message_audio_summary_execution SET poll_attempts = 9");
+        statusResult = result(c, Status.RUNNING, SCRIPT, List.of());
+        makePollDue(); service.reconcile(10);
+        assertThat(executionStatus()).isEqualTo("FAILED");
+        assertThat(availability("D")).isEqualTo("AVAILABLE");
+        assertThat(availability("S")).isEqualTo("UNAVAILABLE");
+        assertThat(jdbc.queryForObject("SELECT status FROM message_audio_summary_generation WHERE voice_type='D'", String.class))
+                .isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void exhaustedAttemptInterruptedByRestartIsFinalizedWithoutAnotherQuery() {
+        start(AudioSummaryVoiceType.D);
+        jdbc.update("UPDATE message_audio_summary_execution SET poll_attempts = 10");
+        makePollDue(); service.reconcile(10);
+        assertThat(executionStatus()).isEqualTo("FAILED");
+        assertThat(statusCalls.get()).isZero();
+    }
+
+    @Test
+    void completedVoicesWithoutExecutionCompletionArePreservedAtLimit() throws Exception {
+        Command c = start(AudioSummaryVoiceType.D);
+        callback(result(c, Status.RUNNING, SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.SUCCEEDED, 0, 1))),
+                "PART_READY").andExpect(status().isOk());
+        jdbc.update("UPDATE message_audio_summary_execution SET poll_attempts = 9");
+        statusCode = 503;
+        makePollDue(); service.reconcile(10);
+        assertThat(executionStatus()).isEqualTo("SUCCEEDED");
+        assertThat(availability("D")).isEqualTo("AVAILABLE");
+    }
+
+    @Test
+    void onlyOneWorkerCanBeginTheSameDuePoll() throws Exception {
+        Command c = start(AudioSummaryVoiceType.D);
+        makePollDue();
+        var pool = Executors.newFixedThreadPool(2);
+        var ready = new CountDownLatch(1);
+        try {
+            var first = pool.submit(() -> { ready.await(); return executions.beginPoll(TENANT, c.executionId(), 10); });
+            var second = pool.submit(() -> { ready.await(); return executions.beginPoll(TENANT, c.executionId(), 10); });
+            ready.countDown();
+            assertThat(List.of(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+            assertThat(jdbc.queryForObject("SELECT poll_attempts FROM message_audio_summary_execution", Integer.class)).isEqualTo(1);
+        } finally { pool.shutdownNow(); }
+    }
+
+    private String executionStatus() {
+        return jdbc.queryForObject("SELECT status FROM message_audio_summary_execution", String.class);
+    }
+
+    @Test
     void timeoutKeepsBothGenerationsInOneRecoverableExecution() {
         accept(AudioSummaryVoiceType.A); startDelayMillis = 250;
         URI base = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
         var timedClient = new OmniAiAudioSummaryClient(new AudioSummaryAiProperties(base, null, null,
                 Duration.ofSeconds(1), Duration.ofMillis(100), 10), mapper, new ServiceApiKeyProperties(null, null));
-        new AudioSummaryExecutionService(executions, source, timedClient).dispatchPending(10);
+        new AudioSummaryExecutionService(executions, source, timedClient, 10).dispatchPending(10);
         assertThat(count("message_audio_summary_execution")).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_generation WHERE status='RUNNING'", Integer.class)).isEqualTo(2);
     }

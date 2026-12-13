@@ -319,7 +319,14 @@ callback/status는 같은 트랜잭션 반영 경로를 사용한다.
 400/409/422는 명시적 실행 실패로 처리한다.
 404/NOT_FOUND 시 새로운 execution을 만들지 않고 동일 execution ID·저장 입력으로 start를 재전송한다.
 Omni는 tenant·execution ID 기준 같은 입력의 start를 멱등 처리해야 한다.
-UNKNOWN/RUNNING의 강제 만료·취소 및 backoff/jitter 상한은 아직 없다.
+polling은 `omni-ai.message-audio-summary.max-poll-attempts`(기본 10회, 양수)로 제한한다.
+최초 start는 횟수에 포함하지 않으며 RUNNING/UNKNOWN 응답, 조회 오류, NOT_FOUND 후 같은 ID의 start 재전송도 polling 1회로 센다.
+시도 횟수는 execution의 `poll_attempts`에 HTTP 호출 전에 저장하므로 재시작 후에도 유지된다.
+10번째 조회 결과를 먼저 반영한 뒤에도 종료되지 않았으면 미완료 음성을 `AI_POLL_ATTEMPTS_EXHAUSTED` 사유로 실패 처리한다.
+이미 완료된 음성은 보존하며, 모든 음성이 성공한 채 전체 완료 이벤트만 누락된 실행은 성공으로 정리한다. 종료 이후 도착한 callback은 상태를 다시 열지 않는다.
+마지막 시도 중 프로세스가 종료되면 다음 polling 예정 시각 이후 남은 실행을 정리한다.
+30초 polling 간격 기준 약 5분 이상이지만 scheduler 지연과 HTTP 처리 시간에 따라 더 길어질 수 있다.
+이 제한은 Orchestrator의 대기를 종료하며 Omni 작업 취소를 요청하지 않는다. backoff/jitter는 아직 없다.
 `eventId`는 필수이나 별도 이벤트 이력은 저장하지 않으며 불변 결과와 상태 조건으로 멱등성을 보장한다.
 
 접수 커밋 이후 Executor가 실행하고 등록 거절·재시작으로 놓친 QUEUED는 Scheduler가 복구한다.
@@ -329,10 +336,12 @@ UNKNOWN/RUNNING의 강제 만료·취소 및 backoff/jitter 상한은 아직 없
 callback은 기존 내부 API와 같이 신뢰된 Ingress 경계에서 노출한다.
 
 설정은 `omni-ai.message-audio-summary.*`의 enabled/base-url/start-path/status-path/
-connect-timeout/request-timeout/sweep-interval/batch-size/execution-pool-size/queue-capacity를 유지한다.
+connect-timeout/request-timeout/sweep-interval/batch-size/max-poll-attempts/execution-pool-size/queue-capacity를 사용한다.
 Omni가 v2 계약을 구현하기 전 환경에서는 `enabled=false`를 사용한다.
 
 ### DB 업그레이드
+
+유한 polling 배포 전에는 `add-audio-summary-poll-attempts.sql`을 적용한다. 기존 실행은 0회부터 계산한다.
 
 신규 DB는 `schema.sql`을 사용한다. 기존 DB는 기존 migration을 적용한 뒤
 각 DB 디렉터리의 `add-audio-summary-chunks.sql`을 한 번 적용한다.

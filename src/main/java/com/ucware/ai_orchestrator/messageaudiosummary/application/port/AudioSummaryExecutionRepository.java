@@ -13,7 +13,8 @@ public interface AudioSummaryExecutionRepository {
     Optional<AudioSummaryExecutionGateway.Command> prepare(Pending pending, AudioSummaryExecutionGateway.Message message);
     List<AudioSummaryExecutionGateway.Command> running(int limit);
     boolean apply(String tenantId, AudioSummaryExecutionResult result);
-    void postpone(String tenantId, String executionId);
+    boolean beginPoll(String tenantId, String executionId, int maxPollAttempts);
+    void failExhausted(String tenantId, String executionId, int maxPollAttempts);
     void postponePending(Pending pending);
 
     record Pending(String tenantId, String generationId, SourceRef source, AudioSummaryVoiceType voiceType,

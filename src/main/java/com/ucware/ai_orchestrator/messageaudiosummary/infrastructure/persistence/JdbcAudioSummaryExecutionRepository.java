@@ -126,12 +126,53 @@ public class JdbcAudioSummaryExecutionRepository implements AudioSummaryExecutio
                 ORDER BY next_poll_at, execution_id LIMIT :limit
                 """).param("limit", limit).query((rs, row) -> read(rs.getString(1))).list());
     }
-    @Override public void postpone(String tenantId, String executionId) {
-        persist(() -> jdbc.sql("""
-                UPDATE message_audio_summary_execution SET next_poll_at = :nextPoll
-                WHERE tenant_id = :tenantId AND execution_id = :id AND status = 'RUNNING'
-                """).param("tenantId", tenantId).param("id", executionId)
-                .param("nextPoll", Timestamp.from(currentTime().plusSeconds(30))).update());
+    @Override public boolean beginPoll(String tenantId, String executionId, int maxPollAttempts) {
+        return persist(() -> transactions.execute(transaction -> {
+            var attempts = jdbc.sql("""
+                    SELECT poll_attempts FROM message_audio_summary_execution
+                    WHERE tenant_id = :tenantId AND execution_id = :id AND status = 'RUNNING'
+                      AND next_poll_at <= CURRENT_TIMESTAMP FOR UPDATE
+                    """).param("tenantId", tenantId).param("id", executionId).query(Integer.class).optional();
+            if (attempts.isEmpty()) { return false; }
+            if (attempts.get() >= maxPollAttempts) {
+                failExhausted(tenantId, executionId, maxPollAttempts);
+                return false;
+            }
+            jdbc.sql("""
+                    UPDATE message_audio_summary_execution
+                    SET next_poll_at = :nextPoll, poll_attempts = poll_attempts + 1
+                    WHERE tenant_id = :tenantId AND execution_id = :id
+                    """).param("tenantId", tenantId).param("id", executionId)
+                    .param("nextPoll", Timestamp.from(currentTime().plusSeconds(30))).update();
+            return true;
+        }));
+    }
+
+    @Override public void failExhausted(String tenantId, String executionId, int maxPollAttempts) {
+        persist(() -> transactions.execute(transaction -> {
+            var exhausted = jdbc.sql("""
+                    SELECT execution_id FROM message_audio_summary_execution
+                    WHERE tenant_id = :tenantId AND execution_id = :id AND status = 'RUNNING'
+                      AND poll_attempts >= :maxAttempts FOR UPDATE
+                    """).param("tenantId", tenantId).param("id", executionId).param("maxAttempts", maxPollAttempts)
+                    .query(String.class).optional();
+            if (exhausted.isEmpty()) { return null; }
+            for (var mapping : mappings(tenantId, executionId)) {
+                if ("RUNNING".equals(mapping.status())) {
+                    setVoiceTerminal(tenantId, executionId, mapping, Status.FAILED, "AI_POLL_ATTEMPTS_EXHAUSTED");
+                }
+                refreshAvailability(tenantId, executionId, mapping.generationId());
+            }
+            // Preserve voices that already finished, including a missing execution-level completion event.
+            var finished = mappings(tenantId, executionId);
+            String status = finished.stream().anyMatch(m -> "FAILED".equals(m.status())) ? "FAILED"
+                    : finished.stream().anyMatch(m -> "CANCELLED".equals(m.status())) ? "CANCELLED" : "SUCCEEDED";
+            jdbc.sql("""
+                    UPDATE message_audio_summary_execution SET status = :status, updated_at = CURRENT_TIMESTAMP
+                    WHERE tenant_id = :tenantId AND execution_id = :id
+                    """).param("tenantId", tenantId).param("id", executionId).param("status", status).update();
+            return null;
+        }));
     }
     @Override public void postponePending(Pending pending) {
         persist(() -> jdbc.sql("""
