@@ -37,10 +37,12 @@ public class ClientIngressAudioSummaryClient implements AudioSummaryReadyNotific
     public void notifyReady(Notification notification) {
         long startedAt = System.nanoTime();
         var body = mapper.createObjectNode().put("type", "MESSAGE_AUDIO_READY");
-        var data = body.putObject("data").put("schema_version", 1)
-                .put("tenant_id", notification.tenantId()).put("user_id", notification.userId())
+        var data = body.putObject("data").put("schema_version", 2)
+                .put("tenant_id", notification.tenantId()).put("voice_type", notification.voiceType().name())
                 .put("delivery_id", notification.deliveryId()).put("message_ref", notification.messageRef())
                 .put("audio_ref", notification.audioRef()).put("expires_at", notification.expiresAt().toString());
+        var users = data.putArray("user_ids");
+        notification.userIds().forEach(users::add);
         data.put("lifecycle_id", notification.lifecycleId())
                 .put("event_id", notification.eventId()).put("revision", notification.revision())
                 .put("state", clientState(notification.state())).put("occurred_at", notification.occurredAt().toString());
@@ -50,8 +52,8 @@ public class ClientIngressAudioSummaryClient implements AudioSummaryReadyNotific
                 .timeout(properties.requestTimeout()).header("Content-Type", "application/json")
                 .header("Accept", "application/json").header("X-Tenant-Id", notification.tenantId())
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
-        logger.info("Audio summary Ingress request. deliveryId={}, method=POST, url={}",
-                notification.deliveryId(), uri);
+        logger.info("Audio summary Ingress request. deliveryId={}, method=POST, url={}, voiceType={}, recipientCount={}",
+                notification.deliveryId(), uri, notification.voiceType(), notification.userIds().size());
         try {
             var response = http.send(request, HttpResponse.BodyHandlers.ofString());
             logger.info("Audio summary Ingress response. deliveryId={}, url={}, httpStatus={}, elapsedMs={}",

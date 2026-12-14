@@ -364,6 +364,248 @@
           }
         }
       }
+    },
+    "/api/v1/message-audio-summaries/{audioRef}/stream": {
+      "get": {
+        "operationId": "streamMessageAudioSummary",
+        "summary": "Sequential chunk download for trusted Client Ingress",
+        "description": "SCRIPT_READY missing at initial lookup: 409 without retry. Relay chunks from index 0 in order. Wait 1 second after each chunk and before each retry; at most 5 additional readiness lookups per index (6 including initial lookup). Other errors stop immediately. HTTP 200 multipart/mixed begins with JSON METADATA (schemaVersion=2), followed by a binary chunk and JSON CHUNK_COMPLETE per index, then COMPLETE, or ERROR. No CHUNK_METADATA JSON part is emitted. Each binary part carries X-Chunk-Index (zero-based integer), X-Audio-Format (nonblank printable ASCII), X-Expected-Size (bytes, int64), and X-Duration-Ms (milliseconds, int64) as part headers, without Content-Length. These are not top-level HTTP response headers. Only CHUNK_COMPLETE confirms an intact chunk. COMPLETE and final boundary are required for overall success. In-stream ERROR does not change HTTP status; disconnect/timeout may have no ERROR. See docs/features/message-audio-summary-download.md. Tenant/user headers must be supplied by authenticated internal Ingress.",
+        "parameters": [
+          {
+            "name": "audioRef",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "X-Tenant-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "X-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Multipart stream; terminal ERROR or abrupt disconnection means failure even with HTTP 200",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "example": "no-store"
+                }
+              }
+            },
+            "content": {
+              "multipart/mixed": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Problem Details before streaming starts",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Problem Details before streaming starts",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Problem Details before streaming starts",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Problem Details before streaming starts",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ai/v1/message-audio-summary/audio/{audioRef}/chunks/{chunkIndex}": {
+      "get": {
+        "operationId": "downloadMessageAudioSummaryChunkProvisional",
+        "summary": "PROVISIONAL Omni binary download contract; configurable in Orchestrator",
+        "description": "Not a confirmed Omni endpoint. GET once per prepared chunk, no automatic retry or redirects. Existing service-api-keys.ai authentication and X-Tenant-Id are forwarded. Expected size comes from stored chunk metadata.",
+        "parameters": [
+          {
+            "name": "audioRef",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "chunkIndex",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "X-Tenant-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Complete standalone chunk; exact metadata size",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/wav": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ai/deliveries/message-audio-summary/ready-notifications": {
+      "post": {
+        "operationId": "acceptGroupedMessageAudioReadyNotification",
+        "summary": "Client Ingress endpoint: accept one ready notification for a D/S recipient group",
+        "description": "Implemented by Client Ingress, called by Orchestrator. Schema version 2 replaces user_id with user_ids and voice_type. One group is tenant + request + generation; A is a D+S generation request, never a recipient voice type. Each voice is notified when its first playable chunk and UI script are ready, without waiting for the other voice. Persist all recipients atomically before returning 202. Deduplicate by tenant_id + delivery_id. Retries reuse the same payload and delivery ID. The group delivery_id equals its persisted event_id. Old and new workers must not overlap; drain v1 deliveries or deduplicate pushes by tenant + event_id + user across cutover. No chunk binary or UI text is included.",
+        "parameters": [
+          {
+            "name": "X-Tenant-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupedAudioReadyNotification"
+              },
+              "example": {
+                "type": "MESSAGE_AUDIO_READY",
+                "data": {
+                  "schema_version": 2,
+                  "tenant_id": "TENANT001",
+                  "voice_type": "S",
+                  "user_ids": [
+                    "USER001",
+                    "USER002"
+                  ],
+                  "delivery_id": "a7f71f8e-6754-48b7-bcf9-c699ed6c9793",
+                  "lifecycle_id": "REQUEST001",
+                  "event_id": "a7f71f8e-6754-48b7-bcf9-c699ed6c9793",
+                  "revision": 1,
+                  "state": "AUDIO_READY",
+                  "occurred_at": "2026-12-14T05:00:00Z",
+                  "message_ref": "MSG001",
+                  "audio_ref": "audio-s-001",
+                  "expires_at": "2099-01-01T00:00:00Z",
+                  "sendID": "SENDER001",
+                  "sendName": "발신자"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Entire recipient group durably accepted; duplicates return the same receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "delivery_id",
+                    "status"
+                  ],
+                  "properties": {
+                    "delivery_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ACCEPTED"
+                      ]
+                    }
+                  }
+                },
+                "example": {
+                  "delivery_id": "a7f71f8e-6754-48b7-bcf9-c699ed6c9793",
+                  "status": "ACCEPTED"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Same group delivery identifier with a conflicting payload.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -973,6 +1215,165 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200
+              }
+            }
+          }
+        }
+      },
+      "AudioDownloadEvent": {
+        "type": "object",
+        "description": "JSON part of the multipart stream (schemaVersion=2), separate from HTTP Problem Details. Per-chunk metadata is carried only in binary part headers. See download guide for required fields per type.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "METADATA",
+              "CHUNK_COMPLETE",
+              "COMPLETE",
+              "ERROR"
+            ]
+          },
+          "schemaVersion": {
+            "type": "integer",
+            "enum": [
+              2
+            ],
+            "example": 2
+          },
+          "audioRef": {
+            "type": "string"
+          },
+          "totalChunks": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "chunkIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "AUDIO_STREAM_FAILED",
+              "CHUNK_WAIT_EXHAUSTED"
+            ]
+          },
+          "retryCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "lastCompletedChunkIndex": {
+            "type": "integer",
+            "minimum": -1
+          }
+        }
+      },
+      "GroupedAudioReadyNotification": {
+        "type": "object",
+        "required": [
+          "type",
+          "data"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "MESSAGE_AUDIO_READY"
+            ]
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "schema_version",
+              "tenant_id",
+              "voice_type",
+              "user_ids",
+              "delivery_id",
+              "lifecycle_id",
+              "event_id",
+              "revision",
+              "state",
+              "occurred_at",
+              "message_ref",
+              "audio_ref",
+              "expires_at"
+            ],
+            "properties": {
+              "schema_version": {
+                "type": "integer",
+                "enum": [
+                  2
+                ]
+              },
+              "tenant_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "voice_type": {
+                "type": "string",
+                "enum": [
+                  "D",
+                  "S"
+                ]
+              },
+              "user_ids": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "description": "Eligible recipients of this request/generation and voice type, sorted by user ID.",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "delivery_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Stable group delivery ID; equals event_id."
+              },
+              "lifecycle_id": {
+                "type": "string",
+                "description": "Original request ID."
+              },
+              "event_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "revision": {
+                "type": "integer",
+                "enum": [
+                  1
+                ]
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "AUDIO_READY"
+                ]
+              },
+              "occurred_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "message_ref": {
+                "type": "string"
+              },
+              "audio_ref": {
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "sendID": {
+                "type": "string"
+              },
+              "sendName": {
+                "type": "string"
               }
             }
           }

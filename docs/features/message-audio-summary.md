@@ -208,9 +208,11 @@ AVAILABLE + COMPLETED + STORED + 논리 audioRef + 생성 종료·최종 동기�
 0번 청크가 유효하고 해당 실행의 0번 UI Part가 존재하면, 적격 수신자의 음성 유형에 맞는
 전달 대기를 청크·UI 저장과 같은 트랜잭션에서 생성한다. 콜백과 status 조회 모두 같은 경로를 사용한다.
 UI script가 늦게 도착해도 전달 대기를 생성하며, 재사용 결과는 접수 트랜잭션에서 확인한다.
-D/S는 독립적으로 통지하고 S→D 대체는 적용하지 않는다.
+D/S는 독립적으로 통지하고 S→D 대체는 적용하지 않는다. 생성 요청 A는 D+S이며 사용자 유형은 D/S다.
+동일 tenant·requestId·generation(실제 음성 유형 D 또는 S)의 적격 수신자를 `user_ids` 배열로 묶어 한 번의 HTTP callback으로 전송한다.
+S가 먼저 준비되면 S 수신자 그룹부터, D가 먼저 준비되면 D 수신자 그룹부터 통지한다. 다른 유형을 기다리며 전송을 지연하지 않는다.
 
-`delivery_id`는 tenant·requestId·수신자·generation별로 한 번 생성한다.
+전송하는 `delivery_id`는 그룹의 영속 `event_id`를 사용하며 tenant·requestId·generation별로 고정된다.
 중복 콜백, 후속 청크, 전체 완료, 동일 요청의 결과 재사용과 통지 재시도는 새 delivery를 생성하지 않는다.
 다른 requestId는 같은 음성을 재사용해도 독립 delivery를 생성하며 lifecycleId는 해당 requestId다.
 실패·만료 후 새 generation을 만들면 새 delivery를 생성할 수 있다.
@@ -229,10 +231,11 @@ X-Tenant-Id: TENANT001
 {
   "type": "MESSAGE_AUDIO_READY",
   "data": {
-    "schema_version": 1,
+    "schema_version": 2,
     "tenant_id": "TENANT001",
-    "user_id": "USER001",
-    "delivery_id": "DELIVERY001",
+    "voice_type": "S",
+    "user_ids": ["USER001", "USER002"],
+    "delivery_id": "a7f71f8e-6754-48b7-bcf9-c699ed6c9793",
     "lifecycle_id": "REQUEST001",
     "event_id": "a7f71f8e-6754-48b7-bcf9-c699ed6c9793",
     "revision": 1,
@@ -251,7 +254,10 @@ X-Tenant-Id: TENANT001
 `state=AUDIO_READY`는 UI 텍스트와 첫 재생 가능 청크가 준비됐다는 공개 상태로 전체 생성 성공을 의미하지 않는다.
 DB의 내부 event 상태 `READY`는 Ingress 전송 시 `AUDIO_READY`로 명시적으로 매핑한다.
 Orchestrator는 `(tenant_id, request_id, generation_id)`별 준비 event를 영속화한다. 같은 유형·generation을
-공유하는 수신자는 같은 `event_id`, `revision`, `state`, `occurred_at`을 받고 `delivery_id`는 수신자별로 다르다.
+공유하는 수신자를 하나의 callback으로 전달하며 같은 `delivery_id`, `event_id`, `revision`, `state`, `occurred_at`을 사용한다.
+`user_ids`는 사용자 ID 오름차순의 중복 없는 배열이다. 부적격 수신자는 제외하고 단일 수신자도 배열로 전달한다.
+기존 수신자별 알림 레코드는 유지하고 그룹을 claim할 때 같은 lease token을 적용한다. 수락·재시도도 그룹 전체에 적용한다.
+새 DB migration은 필요하지 않으며 기존 수신자별 delivery_id 열은 내부 레코드 식별자로 유지한다.
 `revision`은 Client에 노출되는 단계의 순서다. UI 텍스트와 첫 재생 가능 음성이 함께 준비되어
 처음 전송하는 `AUDIO_READY` 알림은 수신자의 D/S 유형·준비 순서·generation과 관계없이 revision 1이다.
 재시도·후속 청크·전체 완료·음성 재생성은 내부 처리이므로 준비 알림의 revision을 증가시키지 않는다.
@@ -268,9 +274,9 @@ Ingress도 이 두 필드를 접수·저장하고 Client Push까지 전달하도
 
 `expires_at`는 최초 준비 시점의 0번 청크 유효기간(UTC RFC 3339)이며 재시도 중 변경하지 않는다.
 전체 생성 완료나 전체 청크의 유효기간을 뜻하지 않는다. Client는 재생 요청 시 현재 상태와 권한을 확인해야 한다.
-Ingress는 tenant/user로 Push 대상을 찾고 기존 Push 계약에 맞게 tenant_id/user_id를 제외해 전달한다.
+Ingress는 tenant_id와 user_ids의 각 사용자로 Push 대상을 찾아 개별 배포한다. 그룹의 전체 수신자 목록을 각 클라이언트에 노출하지 않고 기존 Push 계약에 맞게 전달한다.
 
-Ingress는 통지와 Push 발송 대기를 영속적으로 접수한 뒤 다음 응답을 반환해야 한다.
+Ingress는 그룹의 모든 수신자에 대한 통지와 Push 발송 대기를 영속적으로 접수한 뒤 다음 응답을 반환해야 한다. 일부 수신자만 접수한 상태에서 그룹 전체를 ACCEPTED로 응답하면 안 된다.
 
 ```http
 HTTP/1.1 202 Accepted
@@ -278,20 +284,28 @@ Content-Type: application/json
 ```
 
 ```json
-{"delivery_id":"DELIVERY001","status":"ACCEPTED"}
+{"delivery_id":"a7f71f8e-6754-48b7-bcf9-c699ed6c9793","status":"ACCEPTED"}
 ```
 
 Ingress는 `(tenant_id, delivery_id)`의 같은 요청을 중복 접수해도 동일 응답을 반환하고,
 Push 발송 대기를 추가하지 않아야 한다. 같은 식별자의 다른 payload는 409이며 오류는
 RFC 9457 `application/problem+json` 계약을 따른다. 이 endpoint는 Ingress 측 구현 대상이다.
 
-전달 worker는 별도 scheduler에서 기본 1초 간격으로 최대 20건을 처리한다.
+전달 worker는 별도 scheduler에서 기본 1초 간격으로 최대 20개 수신자 그룹을 처리한다.
 HTTP 호출 전에 DB lease를 확보하고, 202와 일치하는 delivery_id/ACCEPTED 응답을 확인하면 ACCEPTED로 저장한다.
-timeout·비정상 JSON·응답 식별자 불일치·202 이외의 HTTP 응답은 기본 30초 뒤 같은 delivery_id와 payload로 재시도한다.
+timeout·비정상 JSON·응답 식별자 불일치·202 이외의 HTTP 응답은 기본 30초 뒤 같은 그룹 delivery_id와 수신자 배열을 포함한 동일 payload로 재시도한다.
 재시작 후 만료된 lease도 복구한다. lease token은 이전 작업자의 늦은 응답이 새 claim을 변경하지 못하게 한다.
 발송 시 저장된 수신자 적격 여부와 현재 generation 연결·실패 여부를 확인하고 만료된 대기는 EXPIRED로 전환한다.
 실시간 권한 변경을 owner에 재조회하는 기능은 포함하지 않는다.
 Orchestrator는 Ingress 접수만 관리하고 FCM 발송 상태는 Ingress가 관리한다.
+
+### 수신자 그룹 callback으로 전환
+
+- 준비 알림 schema_version을 1에서 2로 올렸다. 기존 user_id는 제거하고 user_ids 배열과 실제 voice_type(D/S)을 전달한다.
+- Ingress는 schema_version=2 수신자 배열과 그룹 단위 영속 접수·중복 처리를 지원해야 한다. 음성 다운로드 GET과 수신자별 다운로드 권한 검증은 변경하지 않는다.
+- 구버전 worker와 신버전 worker를 동시에 실행하지 않는다. 이미 발송 중인 구버전 알림은 전환 전에 정리한다.
+- 구버전 알림이 Ingress에 접수됐지만 응답이 유실되어 PENDING인 경우, 전환 후 그룹 알림의 delivery_id가 달라질 수 있다. 전환 구간의 중복 Push는 `(tenant_id, event_id, user_id)` 기준으로 방지하거나 구버전 대기를 먼저 정상 접수 완료해야 한다.
+- 실제 Ingress와의 배포·연동은 별도 작업이며 Orchestrator 저장소 변경만으로 Ingress가 새 계약을 처리하게 되지는 않는다.
 
 기본 발송은 비활성이다. 다음 환경변수로 활성화한다.
 
@@ -436,3 +450,8 @@ Ingress 통지는 로컬 HTTP 서버로 최소 payload·서비스 인증·접수
 Postman CLI는 로컬 macOS 자격 증명 접근 오류(`SecItemCopyMatching failed -50`)로 실행하지 못했다.
 따라서 조직 API 소비자 검색·CLI simulation·workspace 실행 이력은 확인하지 않았으며,
 OpenAPI와 JUnit의 로컬 HTTP 통합 테스트를 검증 근거로 사용한다.
+
+## 순차 청크 다운로드 API
+
+Ingress GET 스트리밍, 1초/인덱스별 추가 재조회 5회, multipart 이벤트, 오류 계약과 Omni 임시 경로 설정은
+[다운로드 연동 가이드](message-audio-summary-download.md)를 참고한다.

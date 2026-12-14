@@ -123,12 +123,14 @@ class AudioSummaryReadyNotificationTests {
         assertThat(received).isEmpty();
         apply(List.of(), List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
         dispatch();
-        assertThat(received).hasSize(2);
-        assertThat(received).extracting(n -> n.path("data").path("user_id").asText()).containsExactlyInAnyOrder("user-d1", "user-d2");
+        assertThat(received).hasSize(1);
+        assertThat(received.get(0).path("data").path("user_ids")).isEqualTo(mapper.valueToTree(List.of("user-d1", "user-d2")));
+        assertThat(received.get(0).path("data").path("voice_type").asText()).isEqualTo("D");
+        assertThat(received.get(0).path("data").has("user_id")).isFalse();
         for (var body : received) {
             assertThat(body.path("type").asText()).isEqualTo("MESSAGE_AUDIO_READY");
             var data = body.path("data");
-            assertThat(data.size()).isEqualTo(14);
+            assertThat(data.size()).isEqualTo(15);
             assertThat(data.path("lifecycle_id").asText()).isEqualTo("ready-request");
             assertThat(data.has("lifecycleId")).isFalse();
             assertThat(data.path("state").asText()).isEqualTo("AUDIO_READY");
@@ -137,7 +139,7 @@ class AudioSummaryReadyNotificationTests {
             assertThat(Instant.parse(data.path("occurred_at").asText())).isBeforeOrEqualTo(Instant.now());
             assertThat(data.path("sendID").asText()).isEqualTo("sender-1");
             assertThat(data.path("sendName").asText()).isEqualTo("발신자");
-            assertThat(data.path("schema_version").asInt()).isEqualTo(1);
+            assertThat(data.path("schema_version").asInt()).isEqualTo(2);
             assertThat(data.path("tenant_id").asText()).isEqualTo(TENANT);
             assertThat(data.path("message_ref").asText()).isEqualTo(SOURCE.ref());
             assertThat(data.path("audio_ref").asText()).isEqualTo("audio-D");
@@ -152,12 +154,66 @@ class AudioSummaryReadyNotificationTests {
         apply(List.of(), List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
         apply(List.of(), List.of(voice(AudioSummaryVoiceType.S, Status.RUNNING, 0)));
         dispatch();
-        assertThat(received).hasSize(3);
-        assertThat(received.get(2).path("data").path("user_id").asText()).isEqualTo("user-s");
-        assertThat(received.get(2).path("data").path("audio_ref").asText()).isEqualTo("audio-S");
-        assertThat(received.get(2).path("data").path("revision").asLong()).isEqualTo(1);
-        assertThat(received.get(2).path("data").path("event_id").asText())
+        assertThat(received).hasSize(2);
+        assertThat(received.get(1).path("data").path("user_ids")).isEqualTo(mapper.valueToTree(List.of("user-s")));
+        assertThat(received.get(1).path("data").path("voice_type").asText()).isEqualTo("S");
+        assertThat(received.get(1).path("data").path("audio_ref").asText()).isEqualTo("audio-S");
+        assertThat(received.get(1).path("data").path("revision").asLong()).isEqualTo(1);
+        assertThat(received.get(1).path("data").path("event_id").asText())
                 .isNotEqualTo(received.get(0).path("data").path("event_id").asText());
+    }
+
+    @Test
+    void combinedGenerationNotifiesSRecipientsWhenSIsReadyAndDRecipientsWhenDIsReady() {
+        assertThat(command.input().voice().type()).isEqualTo(AudioSummaryVoiceType.A);
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.S, Status.RUNNING, 0)));
+        dispatch();
+        assertThat(received).hasSize(1);
+        assertThat(received.get(0).path("data").path("voice_type").asText()).isEqualTo("S");
+        assertThat(received.get(0).path("data").path("user_ids")).isEqualTo(mapper.valueToTree(List.of("user-s")));
+        apply(List.of(), List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
+        dispatch();
+        assertThat(received).hasSize(2);
+        assertThat(received.get(1).path("data").path("voice_type").asText()).isEqualTo("D");
+        assertThat(received.get(1).path("data").path("user_ids")).isEqualTo(mapper.valueToTree(List.of("user-d1", "user-d2")));
+        assertThat(received).allSatisfy(body -> assertThat(body.path("data").path("delivery_id"))
+                .isEqualTo(body.path("data").path("event_id")));
+    }
+
+    @Test
+    void concurrentWorkersCannotSplitOrDuplicateOneRecipientGroup() throws Exception {
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
+        var workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var first = workers.submit(() -> { start.await(); return notifications.claim(1, LEASE); });
+            var second = workers.submit(() -> { start.await(); return notifications.claim(1, LEASE); });
+            start.countDown();
+            var claimed = java.util.stream.Stream.concat(first.get(5, java.util.concurrent.TimeUnit.SECONDS).stream(),
+                    second.get(5, java.util.concurrent.TimeUnit.SECONDS).stream()).toList();
+            assertThat(claimed).hasSize(1);
+            assertThat(claimed.get(0).notification().userIds()).containsExactly("user-d1", "user-d2");
+            assertThat(pendingCount()).isEqualTo(2);
+            notifications.accepted(claimed.get(0));
+            assertThat(pendingCount()).isZero();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_ready_notification WHERE tenant_id = ? AND status = 'ACCEPTED'",
+                    Integer.class, TENANT)).isEqualTo(2);
+        } finally { workers.shutdownNow(); }
+    }
+
+    @Test
+    void delayedMemberDefersEntireGroupWithoutBlockingOtherReadyVoice() {
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0),
+                voice(AudioSummaryVoiceType.S, Status.RUNNING, 0)));
+        jdbc.update("UPDATE message_audio_summary_ready_notification SET next_attempt_at = TIMESTAMP '2098-01-01 00:00:00' WHERE tenant_id = ? AND user_id = 'user-d2'", TENANT);
+        service.dispatch(1, LEASE, RETRY);
+        assertThat(received).hasSize(1);
+        assertThat(received.get(0).path("data").path("voice_type").asText()).isEqualTo("S");
+        assertThat(pendingCount()).isEqualTo(2);
+        due(); dispatch();
+        assertThat(received).hasSize(2);
+        assertThat(received.get(1).path("data").path("user_ids")).isEqualTo(mapper.valueToTree(List.of("user-d1", "user-d2")));
+        assertThat(pendingCount()).isZero();
     }
 
     @Test
@@ -174,7 +230,7 @@ class AudioSummaryReadyNotificationTests {
         dispatch();
         audio.create(request(), AudioSummaryVoiceType.A, assessments());
         dispatch();
-        assertThat(received).hasSize(3);
+        assertThat(received).hasSize(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_ready_notification WHERE tenant_id = ?", Integer.class, TENANT)).isEqualTo(3);
     }
 
@@ -192,19 +248,19 @@ class AudioSummaryReadyNotificationTests {
         assertThat(result.generations()).allSatisfy(g ->
                 assertThat(g.resolution()).isEqualTo(com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummaryRepository.Resolution.REUSED));
         dispatch();
-        assertThat(received).hasSize(6);
-        assertThat(received.subList(3, 6)).extracting(n -> n.path("data").path("revision").asLong()).containsOnly(1L);
-        var originalEvents = received.subList(0, 3).stream().map(n -> n.path("data").path("event_id").asText()).toList();
-        assertThat(received.subList(3, 6)).allSatisfy(n ->
+        assertThat(received).hasSize(4);
+        assertThat(received.subList(2, 4)).extracting(n -> n.path("data").path("revision").asLong()).containsOnly(1L);
+        var originalEvents = received.subList(0, 2).stream().map(n -> n.path("data").path("event_id").asText()).toList();
+        assertThat(received.subList(2, 4)).allSatisfy(n ->
                 assertThat(n.path("data").path("event_id").asText()).isNotIn(originalEvents));
-        assertThat(received.subList(3, 6)).allSatisfy(body ->
+        assertThat(received.subList(2, 4)).allSatisfy(body ->
                 assertThat(body.path("data").path("lifecycle_id").asText()).isEqualTo("2222"));
         assertThat(received).extracting(n -> n.path("data").path("audio_ref").asText())
                 .containsOnly("audio-D", "audio-S");
         assertThat(received).extracting(n -> n.path("data").path("delivery_id").asText()).doesNotHaveDuplicates();
         audio.create(second, AudioSummaryVoiceType.A, assessments());
         dispatch();
-        assertThat(received).hasSize(6);
+        assertThat(received).hasSize(4);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_generation WHERE tenant_id = ?", Integer.class, TENANT)).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_execution WHERE tenant_id = ?", Integer.class, TENANT)).isEqualTo(1);
     }
@@ -239,8 +295,8 @@ class AudioSummaryReadyNotificationTests {
                 "audio-new-D", Status.RUNNING,
                 List.of(new Chunk(0, "new-chunk-D", "wav", 500, 100, EXPIRY)), null, null)));
         dispatch();
-        assertThat(received).hasSize(4);
-        var regenerated = received.get(2).path("data");
+        assertThat(received).hasSize(2);
+        var regenerated = received.get(1).path("data");
         assertThat(regenerated.path("lifecycle_id")).isEqualTo(original.path("lifecycle_id"));
         assertThat(regenerated.path("revision").asLong()).isEqualTo(1);
         assertThat(regenerated.path("event_id")).isNotEqualTo(original.path("event_id"));
@@ -250,24 +306,25 @@ class AudioSummaryReadyNotificationTests {
 
     @Test
     void uncertainOrInvalidReceiptsRetryTheIdenticalPayloadAndDeliveryId(CapturedOutput output) {
-        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.S, Status.RUNNING, 0)));
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
         // A later owner snapshot must not alter an already accepted request's sender metadata.
         audio.create(request(), AudioSummaryVoiceType.A, assessments(), "changed-sender", "변경된 이름");
         responseStatus = 503;
         dispatch();
-        assertThat(pendingCount()).isEqualTo(1);
+        assertThat(pendingCount()).isEqualTo(2);
         dispatch();
         assertThat(received).hasSize(1); // retry delay is respected
         responseStatus = 202;
         for (String mode : List.of("mismatch", "malformed")) {
             receiptMode = mode;
             due(); dispatch();
-            assertThat(pendingCount()).isEqualTo(1);
+            assertThat(pendingCount()).isEqualTo(2);
         }
         receiptMode = "valid";
         due(); dispatch(); dispatch();
         assertThat(received).hasSize(4).allSatisfy(body -> assertThat(body).isEqualTo(received.get(0)));
         assertThat(pendingCount()).isZero();
+        assertThat(received.get(0).path("data").path("user_ids")).isEqualTo(mapper.valueToTree(List.of("user-d1", "user-d2")));
         assertThat(received.get(0).path("data").path("sendID").asText()).isEqualTo("sender-1");
         assertThat(received.get(0).path("data").path("sendName").asText()).isEqualTo("발신자");
         String deliveryId = received.get(0).path("data").path("delivery_id").asText();
@@ -306,16 +363,17 @@ class AudioSummaryReadyNotificationTests {
 
     @Test
     void failedOrExpiredAudioIsNotSentAndLeaseRecoveryFencesStaleAcknowledgements() {
-        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.S, Status.RUNNING, 0)));
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
         var stale = notifications.claim(1, LEASE).get(0);
         assertThat(notifications.claim(1, LEASE)).isEmpty();
         due();
         var recovered = notifications.claim(1, LEASE).get(0);
         assertThat(recovered.notification()).isEqualTo(stale.notification());
+        assertThat(recovered.notification().userIds()).containsExactly("user-d1", "user-d2");
         notifications.accepted(stale);
-        assertThat(pendingCount()).isEqualTo(1);
+        assertThat(pendingCount()).isEqualTo(2);
         notifications.retry(recovered, RETRY);
-        apply(List.of(), List.of(new Audio(AudioSummaryVoiceType.S, AudioSummaryVoiceType.S, "audio-S", Status.FAILED, List.of(), null, "TTS_FAILED")));
+        apply(List.of(), List.of(new Audio(AudioSummaryVoiceType.D, AudioSummaryVoiceType.D, "audio-D", Status.FAILED, List.of(), null, "TTS_FAILED")));
         due(); dispatch();
         assertThat(received).isEmpty();
         jdbc.update("UPDATE message_audio_summary_ready_notification SET expires_at = TIMESTAMP '2000-01-01 00:00:00' WHERE tenant_id = ?", TENANT);
@@ -342,7 +400,7 @@ class AudioSummaryReadyNotificationTests {
         audio.create(request(), AudioSummaryVoiceType.A, assessments());
         assertThat(pendingCount()).isEqualTo(3);
         dispatch();
-        assertThat(received).hasSize(3);
+        assertThat(received).hasSize(2);
     }
 
     @ParameterizedTest
@@ -354,7 +412,7 @@ class AudioSummaryReadyNotificationTests {
                 deliveryPath, null, null, new ApiKey("X-Service-Key", "test-ingress-key"));
         new ClientIngressAudioSummaryClient(properties, mapper).notifyReady(
                 new com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummaryReadyNotificationGateway.Notification(
-                        TENANT, "user-s", "delivery-path-test", SOURCE.ref(), "audio-S", EXPIRY, null, null, "ready-request",
+                        TENANT, List.of("user-s"), AudioSummaryVoiceType.S, "delivery-path-test", SOURCE.ref(), "audio-S", EXPIRY, null, null, "ready-request",
                         "path-event", 1, "READY", Instant.parse("2026-12-11T00:00:00Z")));
         assertThat(received).hasSize(1);
         assertThat(received.get(0).path("data").path("delivery_id").asText()).isEqualTo("delivery-path-test");

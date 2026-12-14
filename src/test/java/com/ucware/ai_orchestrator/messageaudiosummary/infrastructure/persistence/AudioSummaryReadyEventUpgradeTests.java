@@ -16,7 +16,7 @@ import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 
 class AudioSummaryReadyEventUpgradeTests {
     @Test
-    void backfillsStableEventsAndCanClaimExistingPendingDeliveriesWithoutChangingTheirIds() throws Exception {
+    void backfillsStableEventsAndGroupsPendingDeliveriesWithoutChangingStoredRecipientIds() throws Exception {
         var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
         try {
             String schema = new ClassPathResource("db/h2/schema.sql").getContentAsString(StandardCharsets.UTF_8);
@@ -86,12 +86,14 @@ class AudioSummaryReadyEventUpgradeTests {
 
             var repository = new JdbcAudioSummaryReadyNotificationRepository(JdbcClient.create(db), new DataSourceTransactionManager(db));
             var claims = repository.claim(10, Duration.ofSeconds(30));
-            assertThat(claims).hasSize(3);
+            assertThat(claims).hasSize(2);
             var defaultVoice = claims.stream().filter(c -> c.notification().audioRef().equals("audio-D")).toList();
-            assertThat(defaultVoice).hasSize(2);
-            assertThat(defaultVoice.get(0).notification().eventId()).isEqualTo(defaultVoice.get(1).notification().eventId());
+            assertThat(defaultVoice).hasSize(1);
+            assertThat(defaultVoice.get(0).notification().userIds()).containsExactly("user-d1", "user-d2");
+            assertThat(jdbc.queryForList("SELECT delivery_id FROM message_audio_summary_ready_notification ORDER BY delivery_id", String.class))
+                    .containsExactly("delivery-user-d1", "delivery-user-d2", "delivery-user-s");
             assertThat(claims).allSatisfy(c -> {
-                assertThat(c.notification().deliveryId()).isEqualTo("delivery-" + c.notification().userId());
+                assertThat(c.notification().deliveryId()).isEqualTo(c.notification().eventId());
                 assertThat(c.notification().lifecycleId()).isEqualTo("request");
                 assertThat(c.notification().revision()).isEqualTo(1);
                 assertThat(c.notification().occurredAt()).isNotNull();
