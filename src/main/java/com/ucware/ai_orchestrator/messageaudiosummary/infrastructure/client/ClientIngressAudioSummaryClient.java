@@ -6,12 +6,15 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSummaryReadyNotificationGateway;
 
@@ -64,8 +67,7 @@ public class ClientIngressAudioSummaryClient implements AudioSummaryReadyNotific
                 throw new IllegalStateException("Client Ingress HTTP " + response.statusCode());
             }
             var receipt = mapper.readTree(response.body());
-            if (receipt == null || !notification.deliveryId().equals(receipt.path("delivery_id").asText())
-                    || !"ACCEPTED".equals(receipt.path("status").asText())) {
+            if (!accepted(receipt, notification)) {
                 logger.warn("Audio summary Ingress rejected. deliveryId={}, reason=INVALID_ACCEPTANCE_RECEIPT",
                         notification.deliveryId());
                 throw new IllegalStateException("Invalid Client Ingress acceptance receipt");
@@ -82,6 +84,39 @@ public class ClientIngressAudioSummaryClient implements AudioSummaryReadyNotific
             logFailure(notification, "TRANSPORT_FAILURE", exception, startedAt);
             throw new IllegalStateException("Client Ingress notification uncertain", exception);
         }
+    }
+
+    private boolean accepted(JsonNode receipt, Notification notification) {
+        if (receipt == null) { return false; }
+        if (!receipt.has("results")) {
+            return notification.deliveryId().equals(receipt.path("delivery_id").asText())
+                    && "ACCEPTED".equals(receipt.path("status").asText());
+        }
+        JsonNode results = receipt.path("results");
+        JsonNode acceptedCount = receipt.path("accepted_count");
+        JsonNode rejectedCount = receipt.path("rejected_count");
+        if (!results.isArray() || !acceptedCount.canConvertToInt() || !rejectedCount.canConvertToInt()) {
+            return false;
+        }
+        Set<String> expected = new HashSet<>(notification.userIds());
+        Set<String> seen = new HashSet<>();
+        boolean allAccepted = results.size() == notification.userIds().size()
+                && acceptedCount.intValue() == notification.userIds().size() && rejectedCount.intValue() == 0;
+        for (JsonNode result : results) {
+            String userId = result.path("user_id").asText();
+            String status = result.path("status").asText();
+            int httpStatus = result.path("http_status").asInt(-1);
+            boolean valid = expected.contains(userId) && seen.add(userId)
+                    && notification.deliveryId().equals(result.path("delivery_id").asText())
+                    && "ACCEPTED".equals(status) && httpStatus == 202;
+            if (!valid) {
+                // Log identifying fields only; the response may contain untrusted or sensitive data.
+                logger.warn("Audio summary Ingress recipient not accepted. deliveryId={}, userId={}, status={}, httpStatus={}",
+                        notification.deliveryId(), userId, status, httpStatus);
+                allAccepted = false;
+            }
+        }
+        return allAccepted && seen.equals(expected);
     }
 
     private String clientState(String state) {

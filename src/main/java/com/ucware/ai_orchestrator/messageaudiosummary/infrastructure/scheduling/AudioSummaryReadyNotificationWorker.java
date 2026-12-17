@@ -25,6 +25,6 @@ public class AudioSummaryReadyNotificationWorker {
     @Scheduled(fixedDelayString = "${client-ingress.message-audio-summary.sweep-interval:1s}",
             scheduler = "audioSummaryNotificationTaskScheduler")
     public void run() {
-        service.dispatch(properties.batchSize(), properties.claimDuration(), properties.retryDelay());
+        service.dispatch(properties.batchSize(), properties.claimDuration());
     }
 }

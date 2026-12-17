@@ -21,7 +21,7 @@ public class AudioSummaryReadyNotificationService {
         this.gateway = gateway;
     }
 
-    public void dispatch(int limit, Duration lease, Duration retryDelay) {
+    public void dispatch(int limit, Duration lease) {
         // Claim one at a time so a batch of slow HTTP requests cannot exhaust later claims' leases.
         for (int i = 0; i < limit; i++) {
             var claims = repository.claim(1, lease);
@@ -31,8 +31,8 @@ public class AudioSummaryReadyNotificationService {
                 gateway.notifyReady(claim.notification());
                 repository.accepted(claim);
             } catch (RuntimeException exception) {
-                repository.retry(claim, retryDelay);
-                logger.warn("Audio summary Ingress notification remains pending. deliveryId={}, errorType={}",
+                repository.failed(claim);
+                logger.warn("Audio summary Ingress notification failed permanently. deliveryId={}, errorType={}",
                         claim.notification().deliveryId(), exception.getClass().getSimpleName());
             }
         }

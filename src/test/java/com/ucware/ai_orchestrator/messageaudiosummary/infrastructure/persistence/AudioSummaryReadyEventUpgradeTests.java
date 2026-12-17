@@ -20,7 +20,9 @@ class AudioSummaryReadyEventUpgradeTests {
         var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
         try {
             String schema = new ClassPathResource("db/h2/schema.sql").getContentAsString(StandardCharsets.UTF_8);
-            String legacy = schema.substring(0, schema.indexOf("-- Lifecycle event metadata"));
+            String legacy = schema.substring(0, schema.indexOf("-- Lifecycle event metadata"))
+                    .replace("('PENDING', 'ACCEPTED', 'EXPIRED', 'FAILED')",
+                            "('PENDING', 'ACCEPTED', 'EXPIRED')");
             new ResourceDatabasePopulator(new ByteArrayResource(legacy.getBytes(StandardCharsets.UTF_8))).execute(db);
             var jdbc = new JdbcTemplate(db);
             jdbc.update("""
@@ -84,7 +86,16 @@ class AudioSummaryReadyEventUpgradeTests {
             assertThat(jdbc.queryForList("SELECT * FROM message_audio_summary_ready_event ORDER BY generation_id")).isEqualTo(events);
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'MESSAGE_AUDIO_SUMMARY_READY_REVISION'", Integer.class)).isZero();
 
+            new ResourceDatabasePopulator(new ClassPathResource("db/h2/add-audio-summary-ready-terminal-failure.sql"))
+                    .execute(db);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_ready_notification", Integer.class))
+                    .isEqualTo(3);
             var repository = new JdbcAudioSummaryReadyNotificationRepository(JdbcClient.create(db), new DataSourceTransactionManager(db));
+            // Historical attempts stay recorded, but only never-attempted notifications are dispatchable now.
+            assertThat(repository.claim(10, Duration.ofSeconds(30))).isEmpty();
+            assertThat(jdbc.queryForList("SELECT status FROM message_audio_summary_ready_notification", String.class))
+                    .containsOnly("FAILED");
+            jdbc.update("UPDATE message_audio_summary_ready_notification SET status = 'PENDING', attempts = 0");
             var claims = repository.claim(10, Duration.ofSeconds(30));
             assertThat(claims).hasSize(2);
             var defaultVoice = claims.stream().filter(c -> c.notification().audioRef().equals("audio-D")).toList();
@@ -98,6 +109,9 @@ class AudioSummaryReadyEventUpgradeTests {
                 assertThat(c.notification().revision()).isEqualTo(1);
                 assertThat(c.notification().occurredAt()).isNotNull();
             });
+            jdbc.update("UPDATE message_audio_summary_ready_notification SET status = 'FAILED'");
+            assertThat(jdbc.queryForList("SELECT status FROM message_audio_summary_ready_notification", String.class))
+                    .containsOnly("FAILED");
         } finally {
             db.shutdown();
         }

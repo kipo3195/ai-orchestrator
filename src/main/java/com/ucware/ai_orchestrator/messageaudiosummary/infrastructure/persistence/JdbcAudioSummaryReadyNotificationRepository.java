@@ -31,6 +31,11 @@ public class JdbcAudioSummaryReadyNotificationRepository implements AudioSummary
                     UPDATE message_audio_summary_ready_notification SET status = 'EXPIRED', claim_token = NULL
                     WHERE status = 'PENDING' AND expires_at <= CURRENT_TIMESTAMP
                     """).update();
+            // A claimed notification may have outlived its worker. Never send it a second time.
+            jdbc.sql("""
+                    UPDATE message_audio_summary_ready_notification SET status = 'FAILED', claim_token = NULL
+                    WHERE status = 'PENDING' AND attempts > 0 AND next_attempt_at <= CURRENT_TIMESTAMP
+                    """).update();
             var groups = jdbc.sql("""
                     SELECT e.tenant_id, e.request_id, e.generation_id, e.event_id, e.revision, e.state, e.occurred_at,
                            r.send_id, r.send_name, g.voice_type
@@ -45,7 +50,8 @@ public class JdbcAudioSummaryReadyNotificationRepository implements AudioSummary
                           JOIN message_audio_summary_recipient recipient
                             ON recipient.tenant_id = n.tenant_id AND recipient.request_id = n.request_id AND recipient.user_id = n.user_id
                           WHERE n.tenant_id = e.tenant_id AND n.request_id = e.request_id AND n.generation_id = e.generation_id
-                            AND n.status = 'PENDING' AND n.expires_at > CURRENT_TIMESTAMP AND recipient.eligible = TRUE)
+                            AND n.status = 'PENDING' AND n.attempts = 0
+                            AND n.expires_at > CURRENT_TIMESTAMP AND recipient.eligible = TRUE)
                       AND NOT EXISTS (
                           SELECT 1 FROM message_audio_summary_ready_notification n
                           JOIN message_audio_summary_recipient recipient
@@ -71,7 +77,8 @@ public class JdbcAudioSummaryReadyNotificationRepository implements AudioSummary
                         JOIN message_audio_summary_recipient r
                           ON r.tenant_id = n.tenant_id AND r.request_id = n.request_id AND r.user_id = n.user_id
                         WHERE n.tenant_id = :tenant AND n.request_id = :request AND n.generation_id = :generation
-                          AND n.status = 'PENDING' AND n.expires_at > CURRENT_TIMESTAMP AND r.eligible = TRUE
+                          AND n.status = 'PENDING' AND n.attempts = 0
+                          AND n.expires_at > CURRENT_TIMESTAMP AND r.eligible = TRUE
                         ORDER BY n.user_id FOR UPDATE
                         """).param("tenant", group.tenantId()).param("request", group.requestId())
                         .param("generation", group.generationId()).query((rs, row) -> new Member(rs.getString(1), rs.getString(2),
@@ -110,13 +117,11 @@ public class JdbcAudioSummaryReadyNotificationRepository implements AudioSummary
     }
 
     @Override
-    public void retry(Claim claim, Duration delay) {
-        var now = jdbc.sql("SELECT CURRENT_TIMESTAMP").query((rs, row) -> instant(rs.getObject(1))).single();
+    public void failed(Claim claim) {
         jdbc.sql("""
-                UPDATE message_audio_summary_ready_notification SET next_attempt_at = :next, claim_token = NULL
+                UPDATE message_audio_summary_ready_notification SET status = 'FAILED', claim_token = NULL
                 WHERE tenant_id = :tenant AND claim_token = :token AND status = 'PENDING'
-                """).param("next", Timestamp.from(now.plus(delay)))
-                .param("tenant", claim.notification().tenantId()).param("token", claim.token()).update();
+                """).param("tenant", claim.notification().tenantId()).param("token", claim.token()).update();
     }
 
     private static Instant instant(Object value) { return AudioSummaryReadyNotificationEnqueuer.instant(value); }

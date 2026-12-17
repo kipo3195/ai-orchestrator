@@ -7,7 +7,7 @@ import com.ucware.ai_orchestrator.messageaudiosummary.application.port.AudioSumm
 public interface AudioSummaryReadyNotificationRepository {
     List<Claim> claim(int limit, Duration lease);
     void accepted(Claim claim);
-    void retry(Claim claim, Duration delay);
+    void failed(Claim claim);
 
     record Claim(Notification notification, String token) { }
 }

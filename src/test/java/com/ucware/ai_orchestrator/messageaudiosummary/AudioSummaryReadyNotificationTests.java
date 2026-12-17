@@ -56,7 +56,6 @@ class AudioSummaryReadyNotificationTests {
     private static final Instant EXPIRY = Instant.parse("2099-01-01T00:00:00Z");
     private static final List<UiPart> SCRIPT = List.of(new UiPart(0, "첫 부분"), new UiPart(1, "다음 부분"));
     private static final Duration LEASE = Duration.ofSeconds(30);
-    private static final Duration RETRY = Duration.ofSeconds(30);
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Config {
@@ -93,6 +92,12 @@ class AudioSummaryReadyNotificationTests {
             String receipt = switch (receiptMode) {
                 case "mismatch" -> "{\"delivery_id\":\"other\",\"status\":\"ACCEPTED\"}";
                 case "malformed" -> "invalid-json";
+                case "array" -> "{\"results\":[{\"user_id\":\"user-d1\",\"delivery_id\":\"" + delivery
+                        + "\",\"status\":\"ACCEPTED\",\"http_status\":202},{\"user_id\":\"user-d2\",\"delivery_id\":\""
+                        + delivery + "\",\"status\":\"ACCEPTED\",\"http_status\":202}],\"accepted_count\":2,\"rejected_count\":0}";
+                case "partial" -> "{\"results\":[{\"user_id\":\"user-d1\",\"delivery_id\":\"" + delivery
+                        + "\",\"status\":\"ACCEPTED\",\"http_status\":202},{\"user_id\":\"user-d2\",\"delivery_id\":\""
+                        + delivery + "\",\"status\":\"REJECTED\",\"http_status\":400}],\"accepted_count\":1,\"rejected_count\":1}";
                 default -> "{\"delivery_id\":\"" + delivery + "\",\"status\":\"ACCEPTED\"}";
             };
             byte[] body = receipt.getBytes(StandardCharsets.UTF_8);
@@ -206,7 +211,7 @@ class AudioSummaryReadyNotificationTests {
         apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0),
                 voice(AudioSummaryVoiceType.S, Status.RUNNING, 0)));
         jdbc.update("UPDATE message_audio_summary_ready_notification SET next_attempt_at = TIMESTAMP '2098-01-01 00:00:00' WHERE tenant_id = ? AND user_id = 'user-d2'", TENANT);
-        service.dispatch(1, LEASE, RETRY);
+        service.dispatch(1, LEASE);
         assertThat(received).hasSize(1);
         assertThat(received.get(0).path("data").path("voice_type").asText()).isEqualTo("S");
         assertThat(pendingCount()).isEqualTo(2);
@@ -305,36 +310,63 @@ class AudioSummaryReadyNotificationTests {
     }
 
     @Test
-    void uncertainOrInvalidReceiptsRetryTheIdenticalPayloadAndDeliveryId(CapturedOutput output) {
+    void invalidReceiptFailsWithoutRetry(CapturedOutput output) {
         apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
-        // A later owner snapshot must not alter an already accepted request's sender metadata.
-        audio.create(request(), AudioSummaryVoiceType.A, assessments(), "changed-sender", "변경된 이름");
-        responseStatus = 503;
+        receiptMode = "mismatch";
         dispatch();
-        assertThat(pendingCount()).isEqualTo(2);
-        dispatch();
-        assertThat(received).hasSize(1); // retry delay is respected
-        responseStatus = 202;
-        for (String mode : List.of("mismatch", "malformed")) {
-            receiptMode = mode;
-            due(); dispatch();
-            assertThat(pendingCount()).isEqualTo(2);
-        }
-        receiptMode = "valid";
-        due(); dispatch(); dispatch();
-        assertThat(received).hasSize(4).allSatisfy(body -> assertThat(body).isEqualTo(received.get(0)));
+        due(); dispatch();
+        assertThat(received).hasSize(1);
         assertThat(pendingCount()).isZero();
+        assertThat(failedCount()).isEqualTo(2);
         assertThat(received.get(0).path("data").path("user_ids")).isEqualTo(mapper.valueToTree(List.of("user-d1", "user-d2")));
-        assertThat(received.get(0).path("data").path("sendID").asText()).isEqualTo("sender-1");
-        assertThat(received.get(0).path("data").path("sendName").asText()).isEqualTo("발신자");
         String deliveryId = received.get(0).path("data").path("delivery_id").asText();
         assertThat(output.getOut())
                 .contains("Audio summary Ingress request. deliveryId=" + deliveryId + ", method=POST, url=http://127.0.0.1:"
                         + server.getAddress().getPort() + "/ai/deliveries/message-audio-summary/ready-notifications")
-                .contains("httpStatus=503", "httpStatus=202", "elapsedMs=", "reason=UNEXPECTED_HTTP_STATUS",
-                        "reason=INVALID_ACCEPTANCE_RECEIPT", "reason=INVALID_RESPONSE_JSON",
-                        "Audio summary Ingress accepted. deliveryId=" + deliveryId)
-                .doesNotContain("test-ingress-key", "invalid-json", "\"schema_version\"");
+                .contains("httpStatus=202", "reason=INVALID_ACCEPTANCE_RECEIPT", "failed permanently")
+                .doesNotContain("test-ingress-key", "\"schema_version\"");
+    }
+
+    @Test
+    void recipientResultsAcceptWholeGroupOnlyWhenEveryUserIsAccepted(CapturedOutput output) {
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
+        receiptMode = "partial";
+        dispatch();
+        assertThat(failedCount()).isEqualTo(2);
+        assertThat(output.getOut()).contains("userId=user-d2", "status=REJECTED", "httpStatus=400");
+        due(); dispatch();
+        assertThat(received).hasSize(1);
+    }
+
+    @Test
+    void completeRecipientResultsAreAccepted() {
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
+        receiptMode = "array";
+        dispatch();
+        assertThat(received).hasSize(1);
+        assertThat(pendingCount()).isZero();
+        assertThat(failedCount()).isZero();
+    }
+
+    @Test
+    void malformedReceiptFailsWithoutRetry() {
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.S, Status.RUNNING, 0)));
+        receiptMode = "malformed";
+        dispatch();
+        due(); dispatch();
+        assertThat(received).hasSize(1);
+        assertThat(failedCount()).isEqualTo(1);
+    }
+
+    @Test
+    void unexpectedHttpStatusFailsWithoutRetry() {
+        apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.S, Status.RUNNING, 0)));
+        responseStatus = 503;
+        dispatch();
+        responseStatus = 202;
+        due(); dispatch();
+        assertThat(received).hasSize(1);
+        assertThat(failedCount()).isEqualTo(1);
     }
 
     @Test
@@ -344,7 +376,8 @@ class AudioSummaryReadyNotificationTests {
         server.stop(0);
         server = null;
         dispatch();
-        assertThat(pendingCount()).isEqualTo(1);
+        assertThat(pendingCount()).isZero();
+        assertThat(failedCount()).isEqualTo(1);
         assertThat(output.getOut()).contains("Audio summary Ingress failed.",
                         "url=http://127.0.0.1:" + port + "/ai/deliveries/message-audio-summary/ready-notifications",
                         "reason=TRANSPORT_FAILURE", "errorType=ConnectException", "causeType=", "elapsedMs=")
@@ -362,17 +395,15 @@ class AudioSummaryReadyNotificationTests {
     }
 
     @Test
-    void failedOrExpiredAudioIsNotSentAndLeaseRecoveryFencesStaleAcknowledgements() {
+    void failedOrExpiredAudioIsNotSentAndExpiredLeaseNeverResends() {
         apply(SCRIPT, List.of(voice(AudioSummaryVoiceType.D, Status.RUNNING, 0)));
         var stale = notifications.claim(1, LEASE).get(0);
         assertThat(notifications.claim(1, LEASE)).isEmpty();
         due();
-        var recovered = notifications.claim(1, LEASE).get(0);
-        assertThat(recovered.notification()).isEqualTo(stale.notification());
-        assertThat(recovered.notification().userIds()).containsExactly("user-d1", "user-d2");
+        assertThat(notifications.claim(1, LEASE)).isEmpty();
         notifications.accepted(stale);
-        assertThat(pendingCount()).isEqualTo(2);
-        notifications.retry(recovered, RETRY);
+        assertThat(pendingCount()).isZero();
+        assertThat(failedCount()).isEqualTo(2);
         apply(List.of(), List.of(new Audio(AudioSummaryVoiceType.D, AudioSummaryVoiceType.D, "audio-D", Status.FAILED, List.of(), null, "TTS_FAILED")));
         due(); dispatch();
         assertThat(received).isEmpty();
@@ -418,9 +449,10 @@ class AudioSummaryReadyNotificationTests {
         assertThat(received.get(0).path("data").path("delivery_id").asText()).isEqualTo("delivery-path-test");
     }
 
-    private void dispatch() { service.dispatch(20, LEASE, RETRY); }
+    private void dispatch() { service.dispatch(20, LEASE); }
     private void due() { jdbc.update("UPDATE message_audio_summary_ready_notification SET next_attempt_at = CURRENT_TIMESTAMP WHERE tenant_id = ?", TENANT); }
     private int pendingCount() { return jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_ready_notification WHERE tenant_id = ? AND status = 'PENDING'", Integer.class, TENANT); }
+    private int failedCount() { return jdbc.queryForObject("SELECT COUNT(*) FROM message_audio_summary_ready_notification WHERE tenant_id = ? AND status = 'FAILED'", Integer.class, TENANT); }
     private void apply(List<UiPart> script, List<Audio> voices) {
         executions.apply(TENANT, new AudioSummaryExecutionResult(command.executionId(), Command.TASK_TYPE, 2, Status.RUNNING,
                 new Result(SOURCE.ref(), script, voices), null));

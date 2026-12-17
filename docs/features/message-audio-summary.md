@@ -213,7 +213,7 @@ D/S는 독립적으로 통지하고 S→D 대체는 적용하지 않는다. 생�
 S가 먼저 준비되면 S 수신자 그룹부터, D가 먼저 준비되면 D 수신자 그룹부터 통지한다. 다른 유형을 기다리며 전송을 지연하지 않는다.
 
 전송하는 `delivery_id`는 그룹의 영속 `event_id`를 사용하며 tenant·requestId·generation별로 고정된다.
-중복 콜백, 후속 청크, 전체 완료, 동일 요청의 결과 재사용과 통지 재시도는 새 delivery를 생성하지 않는다.
+중복 콜백, 후속 청크, 전체 완료, 동일 요청의 결과 재사용은 새 delivery를 생성하지 않는다.
 다른 requestId는 같은 음성을 재사용해도 독립 delivery를 생성하며 lifecycleId는 해당 requestId다.
 실패·만료 후 새 generation을 만들면 새 delivery를 생성할 수 있다.
 `audio_ref`는 첫 파일이 아닌 논리 음성 결과이며 같은 음성 결과를 사용하는 수신자가 공유한다.
@@ -250,30 +250,32 @@ X-Tenant-Id: TENANT001
 }
 ```
 
-`lifecycle_id`는 Client Ingress가 최초 생성하고 Orchestrator가 접수한 requestId이며, 재시도·새 generation에서도 유지한다.
+`lifecycle_id`는 Client Ingress가 최초 생성하고 Orchestrator가 접수한 requestId이며, 새 generation에서도 유지한다.
 `state=AUDIO_READY`는 UI 텍스트와 첫 재생 가능 청크가 준비됐다는 공개 상태로 전체 생성 성공을 의미하지 않는다.
 DB의 내부 event 상태 `READY`는 Ingress 전송 시 `AUDIO_READY`로 명시적으로 매핑한다.
 Orchestrator는 `(tenant_id, request_id, generation_id)`별 준비 event를 영속화한다. 같은 유형·generation을
 공유하는 수신자를 하나의 callback으로 전달하며 같은 `delivery_id`, `event_id`, `revision`, `state`, `occurred_at`을 사용한다.
 `user_ids`는 사용자 ID 오름차순의 중복 없는 배열이다. 부적격 수신자는 제외하고 단일 수신자도 배열로 전달한다.
-기존 수신자별 알림 레코드는 유지하고 그룹을 claim할 때 같은 lease token을 적용한다. 수락·재시도도 그룹 전체에 적용한다.
+기존 수신자별 알림 레코드는 유지하고 그룹을 claim할 때 같은 lease token을 적용한다. 수락·실패도 그룹 전체에 적용한다.
 새 DB migration은 필요하지 않으며 기존 수신자별 delivery_id 열은 내부 레코드 식별자로 유지한다.
 `revision`은 Client에 노출되는 단계의 순서다. UI 텍스트와 첫 재생 가능 음성이 함께 준비되어
 처음 전송하는 `AUDIO_READY` 알림은 수신자의 D/S 유형·준비 순서·generation과 관계없이 revision 1이다.
-재시도·후속 청크·전체 완료·음성 재생성은 내부 처리이므로 준비 알림의 revision을 증가시키지 않는다.
+후속 청크·전체 완료·음성 재생성은 내부 처리이므로 준비 알림의 revision을 증가시키지 않는다.
 명시적 음성 요청의 파일 제공 결과는 revision 2로 정의하되, 해당 API와 결과 이벤트는 아직 구현되지 않았다.
 `message_audio_summary_ready_revision` 카운터 테이블은 사용하지 않는다.
-`occurred_at`은 event 최초 생성 시각을 UTC RFC 3339로 전송한다. 재시작과 재전송에도 저장된 metadata를 사용한다.
+`occurred_at`은 event 최초 생성 시각을 UTC RFC 3339로 전송한다. 재시작 후에도 저장된 metadata를 사용한다.
 Ingress는 Push에도 같은 event metadata를 유지한다. Omni 실행 callback의 event ID·status와는 별개다.
 
 `sendID`, `sendName`은 접수 시 `MSG_INFO`의 `msg_send_id`, `msg_send_name`에서 확보한
 발신자 정보다. `message_audio_summary_request.send_id/send_name`에 별도로 저장하며
-중복 접수나 통지 재시도에서 변경하지 않는다. Omni 요청·콜백에는 추가하지 않는다.
+중복 접수에서 변경하지 않는다. Omni 요청·콜백에는 추가하지 않는다.
 기존 접수 데이터 또는 owner 응답에 값이 없으면 해당 필드는 생략한다.
 Ingress도 이 두 필드를 접수·저장하고 Client Push까지 전달하도록 지원해야 한다.
 
-`expires_at`는 최초 준비 시점의 0번 청크 유효기간(UTC RFC 3339)이며 재시도 중 변경하지 않는다.
-전체 생성 완료나 전체 청크의 유효기간을 뜻하지 않는다. Client는 재생 요청 시 현재 상태와 권한을 확인해야 한다.
+`expires_at`는 Omni가 전달한 0번 오디오 청크의 유효 시각(UTC RFC 3339)이며, 통지 재시도의 기한이 아니다.
+전체 생성 완료나 전체 청크의 유효기간을 뜻하지 않는다. 최초 전송 전에 이 시각이 지나면 통지를 보내지 않고 EXPIRED로 처리한다.
+전송을 시도한 뒤 실패하면 유효 시각이 남아 있어도 FAILED로 종료하며 재시도하지 않는다.
+Client는 재생 요청 시 현재 상태와 권한을 확인해야 한다.
 Ingress는 tenant_id와 user_ids의 각 사용자로 Push 대상을 찾아 개별 배포한다. 그룹의 전체 수신자 목록을 각 클라이언트에 노출하지 않고 기존 Push 계약에 맞게 전달한다.
 
 Ingress는 그룹의 모든 수신자에 대한 통지와 Push 발송 대기를 영속적으로 접수한 뒤 다음 응답을 반환해야 한다. 일부 수신자만 접수한 상태에서 그룹 전체를 ACCEPTED로 응답하면 안 된다.
@@ -293,8 +295,11 @@ RFC 9457 `application/problem+json` 계약을 따른다. 이 endpoint는 Ingress
 
 전달 worker는 별도 scheduler에서 기본 1초 간격으로 최대 20개 수신자 그룹을 처리한다.
 HTTP 호출 전에 DB lease를 확보하고, 202와 일치하는 delivery_id/ACCEPTED 응답을 확인하면 ACCEPTED로 저장한다.
-timeout·비정상 JSON·응답 식별자 불일치·202 이외의 HTTP 응답은 기본 30초 뒤 같은 그룹 delivery_id와 수신자 배열을 포함한 동일 payload로 재시도한다.
-재시작 후 만료된 lease도 복구한다. lease token은 이전 작업자의 늦은 응답이 새 claim을 변경하지 못하게 한다.
+Ingress의 수신자별 `results`, `accepted_count`, `rejected_count` 응답도 지원한다. 요청한 모든 사용자에 대해
+동일한 delivery ID와 ACCEPTED/202 결과가 각각 한 번씩 있어야 전체 그룹을 ACCEPTED로 저장한다.
+거절된 수신자 결과는 사용자 ID·상태·HTTP 상태를 로그에 남긴다.
+timeout·비정상 JSON·응답 불일치·일부 거절·202 이외의 HTTP 응답은 그룹 전체를 FAILED로 저장하며 재전송하지 않는다.
+재시작 후 만료된 lease도 FAILED로 정리한다. lease token은 이전 작업자의 늦은 응답이 새 상태를 변경하지 못하게 한다.
 발송 시 저장된 수신자 적격 여부와 현재 generation 연결·실패 여부를 확인하고 만료된 대기는 EXPIRED로 전환한다.
 실시간 권한 변경을 owner에 재조회하는 기능은 포함하지 않는다.
 Orchestrator는 Ingress 접수만 관리하고 FCM 발송 상태는 Ingress가 관리한다.
@@ -322,7 +327,7 @@ owner-base-urls를 사용하고, 준비 통지는 연결과 무관한 base-url�
 `CLIENT_INGRESS_API_KEY_HEADER`/`CLIENT_INGRESS_API_KEY`를 생략하면 기존 `service-api-keys.ws` 설정을 사용한다.
 준비 통지 경로는 공통 delivery-path 뒤에 `/message-audio-summary/ready-notifications`를 붙인다.
 `CLIENT_INGRESS_DELIVERY_PATH`로 공통 경로를 변경할 수 있다(기본 `/ai/deliveries`).
-음성 통지 전용 설정은 `client-ingress.message-audio-summary.*`의 enabled/retry-delay/
+음성 통지 전용 설정은 `client-ingress.message-audio-summary.*`의 enabled/
 claim-duration/sweep-interval/batch-size다. claim-duration은 공통 connect-timeout과 request-timeout의 합보다 커야 한다.
 서비스 키는 로그에 출력하지 않는다.
 
@@ -375,6 +380,8 @@ Ingress event metadata 지원 배포 전에는 Orchestrator 인스턴스를 중�
 request 내 revision 유니크 제약과 잘못 추가한 카운터 테이블을 제거한다.
 기존 event ID·delivery ID·전송 횟수·접수 상태·만료 시각은 유지한다. 이미 ACCEPTED인 알림을 다시 발송하지 않는다.
 새 준비 event와 수신자별 전달 대기는 같은 트랜잭션에 저장한다.
+재전송 없는 준비 통지 worker 배포 전에는 `add-audio-summary-ready-terminal-failure.sql`을 적용한다.
+기존 PENDING 중 전송 시도 횟수가 1 이상인 건은 새 worker가 FAILED로 정리하며 재전송하지 않는다.
 신규 DB는 갱신된 `schema.sql`만 적용한다.
 v1 작업 접수를 중지하고 진행 중 실행을 기존 버전에서 종료한 뒤 업그레이드한다.
 새 코드의 복구 대상은 contract_version=2뿐이며 v1 입력을 v2로 재해석하거나 재전송하지 않는다.
@@ -445,7 +452,7 @@ v2 요청 직렬화·A 단일 실행·D/S 유형별 성공/실패/취소, callba
 동일 실행·동일 입력 재전송, 커밋 후 실행·등록 거절·복구 경합을 확인한다.
 H2 업그레이드 테스트는 기존 데이터 보존과 v1/v2 구분을 확인한다.
 Ingress 통지는 로컬 HTTP 서버로 최소 payload·서비스 인증·접수 응답 검증, D/S별 수신자 선택,
-지연 script·중복·완료·재사용, 동일 payload 재시도·lease 복구, 만료/실패 발송 제외와 저장 롤백을 확인한다.
+지연 script·중복·완료·재사용, 수신자별 응답 검증·재전송 방지·만료 lease 실패 처리와 저장 롤백을 확인한다.
 실제 Omni/Ingress/Message owner/MariaDB를 연결한 통합 검증과 실제 음성 생성은 후속 검증 대상이다.
 Postman CLI는 로컬 macOS 자격 증명 접근 오류(`SecItemCopyMatching failed -50`)로 실행하지 못했다.
 따라서 조직 API 소비자 검색·CLI simulation·workspace 실행 이력은 확인하지 않았으며,
