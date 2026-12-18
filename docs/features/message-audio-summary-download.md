@@ -88,9 +88,11 @@ Ingress는 경계 문자열을 처리하는 **바이너리 안전한 multipart �
 오류 예시:
 
 ```json
-{"type":"ERROR","code":"CHUNK_WAIT_EXHAUSTED","chunkIndex":1,"retryCount":5,"lastCompletedChunkIndex":0}
+{"type":"ERROR","errorType":"orchestrator:chunk-wait-exhausted","title":"Audio chunk wait exhausted","detail":"Audio chunk wait limit exceeded","code":"CHUNK_WAIT_EXHAUSTED","chunkIndex":1,"retryCount":5,"lastCompletedChunkIndex":0}
 ```
 
+`AUDIO_STREAM_FAILED`는 `errorType=orchestrator:audio-stream-failed`, `title=Audio stream failed`, `detail=Audio download could not be completed`로 보낸다.
+`type=ERROR`는 multipart 이벤트 종류이며 `errorType`은 오류별 고정 식별자다.
 `retryCount`는 현재 인덱스에서 실제 추가 조회를 수행한 횟수이며 최초 확인을 제외한다.
 첫 파일 도중 실패하면 `lastCompletedChunkIndex=-1`이다.
 오류 파트 뒤에는 최종 boundary를 전송하며 COMPLETE는 전송하지 않는다.
@@ -107,13 +109,13 @@ Ingress 연결 종료가 write 실패로 감지되면 upstream 스트림을 닫�
 
 | HTTP 상태 | code | 의미 |
 | --- | --- | --- |
-| 400 | 없음 | 필수 헤더 누락 또는 잘못된 요청 |
+| 400 | INVALID_AUDIO_DOWNLOAD_REQUEST | 필수 헤더 누락 또는 잘못된 요청 |
 | 404 | AUDIO_NOT_FOUND | 결과 없음 또는 해당 수신자에게 접근 불가 |
 | 409 | AUDIO_NOT_READY | 최초 조회에 전체 스크립트 없음 |
 | 503 | AUDIO_STREAM_FAILED | 최초 DB 조회 장애, 생성 실패, 다운로드 실행 자원 부족 등 |
 
 JSON 오류 응답은 RFC 9457 `application/problem+json`이다.
-`type`은 `urn:ucware:problem:audio-not-ready`처럼 오류별 고정 식별자이고, HTTP 상태와 본문의 status가 일치한다.
+`type`은 `orchestrator:` 접두어와 `code`를 소문자 kebab-case로 변환한 값으로 구성한 오류별 고정 식별자다(예: `orchestrator:invalid-audio-download-request`, `orchestrator:audio-not-ready`). 상태 코드는 HTTP 응답에만 포함하고 JSON 본문에는 `status` 필드를 넣지 않는다.
 응답을 시작한 이후 청크 대기 초과 또는 기타 장애는 위의 ERROR 파트로 전달된다.
 
 ## Omni 임시 다운로드 계약과 설정

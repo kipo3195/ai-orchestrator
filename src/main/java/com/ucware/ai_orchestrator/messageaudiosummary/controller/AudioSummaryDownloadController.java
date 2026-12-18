@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -116,8 +117,19 @@ public class AudioSummaryDownloadController {
             event(Map.of("type", "COMPLETE", "totalChunks", totalChunks)); close();
         }
         @Override public void error(String code, int index, int retries, int lastCompleted) throws IOException {
-            event(Map.of("type", "ERROR", "code", code, "chunkIndex", index, "retryCount", retries,
-                    "lastCompletedChunkIndex", lastCompleted)); close();
+            String title = switch (code) {
+                case "CHUNK_WAIT_EXHAUSTED" -> "Audio chunk wait exhausted";
+                case "AUDIO_STREAM_FAILED" -> "Audio stream failed";
+                default -> throw new IllegalArgumentException("Unknown audio download error code");
+            };
+            String detail = switch (code) {
+                case "CHUNK_WAIT_EXHAUSTED" -> "Audio chunk wait limit exceeded";
+                case "AUDIO_STREAM_FAILED" -> "Audio download could not be completed";
+                default -> throw new IllegalArgumentException("Unknown audio download error code");
+            };
+            event(Map.of("type", "ERROR", "errorType", "orchestrator:" + code.toLowerCase(Locale.ROOT).replace('_', '-'),
+                    "title", title, "detail", detail, "code", code, "chunkIndex", index,
+                    "retryCount", retries, "lastCompletedChunkIndex", lastCompleted)); close();
         }
         private void close() throws IOException { text("--" + boundary + "--\r\n"); output.flush(); }
     }

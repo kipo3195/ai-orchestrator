@@ -8,6 +8,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -31,24 +32,64 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 @EnableConfigurationProperties(AudioSummaryDownloadProperties.class)
 class AudioSummaryDownloadControllerTests {
     @Autowired MockMvc mvc;
+    @Autowired ObjectMapper mapper;
     @MockitoBean AudioSummaryDownloadService service;
     private static final String PATH = "/api/v1/message-audio-summaries/audio-1/stream";
 
     @ParameterizedTest
     @CsvSource({"AUDIO_NOT_FOUND,404", "AUDIO_NOT_READY,409", "CHUNK_WAIT_EXHAUSTED,503", "AUDIO_STREAM_FAILED,503"})
-    void errorsUseMatchingProblemStatusAndStableType(Code code, int status) throws Exception {
+    void errorsUseHttpStatusAndStableProblemType(Code code, int status) throws Exception {
         when(service.prepare("t", "u", "audio-1")).thenThrow(new AudioSummaryDownloadException(code));
         mvc.perform(get(PATH).header("X-Tenant-Id", "t").header("X-User-Id", "u"))
                 .andExpect(status().is(status)).andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
-                .andExpect(jsonPath("$.status").value(status)).andExpect(jsonPath("$.title").isNotEmpty())
+                .andExpect(jsonPath("$.status").doesNotExist()).andExpect(jsonPath("$.title").isNotEmpty())
                 .andExpect(jsonPath("$.detail").isNotEmpty()).andExpect(jsonPath("$.code").value(code.name()))
-                .andExpect(jsonPath("$.type").value("urn:ucware:problem:" + code.name().toLowerCase().replace('_', '-')));
+                .andExpect(jsonPath("$.type").value("orchestrator:" + code.name().toLowerCase().replace('_', '-')));
     }
     @Test void missingIdentityHeaderIsProblem400() throws Exception {
         mvc.perform(get(PATH).header("X-Tenant-Id", "t")).andExpect(status().isBadRequest())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
-                .andExpect(jsonPath("$.status").value(400)).andExpect(jsonPath("$.title").value("Bad Request"));
+                .andExpect(jsonPath("$.status").doesNotExist())
+                .andExpect(jsonPath("$.type").value("orchestrator:invalid-audio-download-request"))
+                .andExpect(jsonPath("$.title").value("Bad Request"))
+                .andExpect(jsonPath("$.detail").value("Invalid audio download request"))
+                .andExpect(jsonPath("$.code").value("INVALID_AUDIO_DOWNLOAD_REQUEST"));
         verifyNoInteractions(service);
+    }
+    @ParameterizedTest
+    @CsvSource({
+            "CHUNK_WAIT_EXHAUSTED,Audio chunk wait exhausted,Audio chunk wait limit exceeded",
+            "AUDIO_STREAM_FAILED,Audio stream failed,Audio download could not be completed"
+    })
+    void streamErrorIncludesStableTypeAndDescription(String code, String title, String detail) throws Exception {
+        var session = mock(AudioSummaryDownloadService.Session.class);
+        when(service.prepare("t", "u", "audio-1")).thenReturn(session);
+        doAnswer(i -> {
+            var sink = i.getArgument(1, AudioSummaryDownloadService.Sink.class);
+            sink.metadata("audio-1", 2);
+            sink.error(code, 1, 0, 0);
+            return null;
+        }).when(service).stream(eq(session), any());
+        var pending = mvc.perform(get(PATH).header("X-Tenant-Id", "t").header("X-User-Id", "u"))
+                .andExpect(request().asyncStarted()).andReturn();
+        var response = mvc.perform(asyncDispatch(pending)).andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith("multipart/mixed")).andReturn().getResponse();
+        String boundary = response.getContentType().split("boundary=")[1];
+        String body = response.getContentAsString();
+        var parts = body.split(java.util.regex.Pattern.quote("--" + boundary));
+        assertThat(parts).hasSize(4);
+        assertThat(parts[2]).startsWith("\r\nContent-Type: application/json\r\n\r\n");
+        var error = mapper.readTree(parts[2].substring(parts[2].indexOf("\r\n\r\n") + 4).trim());
+        assertThat(error.path("type").asText()).isEqualTo("ERROR");
+        assertThat(error.path("errorType").asText()).isEqualTo("orchestrator:" + code.toLowerCase().replace('_', '-'));
+        assertThat(error.path("title").asText()).isEqualTo(title);
+        assertThat(error.path("detail").asText()).isEqualTo(detail);
+        assertThat(error.path("code").asText()).isEqualTo(code);
+        assertThat(error.path("chunkIndex").asInt()).isEqualTo(1);
+        assertThat(error.path("retryCount").asInt()).isZero();
+        assertThat(error.path("lastCompletedChunkIndex").asInt()).isZero();
+        assertThat(error.has("status")).isFalse();
+        assertThat(body).endsWith("--" + boundary + "--\r\n").doesNotContain("\"type\":\"COMPLETE\"");
     }
     @Test void streamsBinaryAndExplicitCompletion() throws Exception {
         var session = mock(AudioSummaryDownloadService.Session.class);
